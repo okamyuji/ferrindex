@@ -1267,14 +1267,20 @@ fn ambiguity_across_kotlin_and_another_language_still_suggests_precise() {
 #[test]
 fn kotlin_precise_says_why_and_falls_back_to_name_matches() {
     let r = two_kotlin_defs();
-    r.trust();
-    let o = r.run(&["callers", "bar", "--precise"]);
-    assert_eq!(o.code, 0);
-    assert_eq!(o.lines(), ["use.kt:2:7 call in user\ta.bar()"]);
-    assert_eq!(
-        o.err.lines().next(),
-        Some(
-            "ferrindex: --precise: Kotlin: 言語サーバーに対応していない言語です。名前一致の結果です（未確定）"
-        )
-    );
+    // 信頼しても絞れないので、未信頼でも `ferrindex trust` を勧めない
+    for trusted in [false, true] {
+        if trusted {
+            r.trust();
+        }
+        let o = r.run(&["callers", "bar", "--precise"]);
+        assert_eq!(o.code, 0);
+        assert_eq!(o.lines(), ["use.kt:2:7 call in user\ta.bar()"]);
+        assert_eq!(
+            o.err.lines().next(),
+            Some(
+                "ferrindex: --precise: Kotlin: 言語サーバーに対応していない言語です。名前一致の結果です（未確定）"
+            ),
+            "{trusted}"
+        );
+    }
 }

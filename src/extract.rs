@@ -3,7 +3,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Parser};
 use tree_sitter_tags::TagsContext;
 
-use crate::lang::{Lang, kind_id, tags_config};
+use crate::lang::{Lang, kind_id, parses_safely, tags_config};
 use crate::markdown;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +26,9 @@ pub fn extract(lang: Lang, src: &[u8]) -> Vec<Def> {
     };
     if lang == Lang::Markdown {
         return markdown::headings(text);
+    }
+    if !parses_safely(lang, src) {
+        return Vec::new();
     }
     tag_defs(lang, src).unwrap_or_default()
 }
@@ -187,9 +190,15 @@ fn ruby_owner(body: Node<'_>, name: Node<'_>, src: &[u8]) -> Option<String> {
 
 /// `fun A.B<T>.f()` の `B`。関数型のレシーバは名前を持たないので None。
 fn kotlin_receiver(decl: Node<'_>, src: &[u8]) -> Option<String> {
-    let mut ty = decl.child_by_field_name("receiver")?.named_child(0)?;
-    if ty.kind() == "nullable_type" {
-        ty = ty.named_child(0)?;
+    let mut ty = decl.child_by_field_name("receiver")?;
+    // 注釈、`?`、括弧を外す
+    while matches!(
+        ty.kind(),
+        "receiver_type" | "nullable_type" | "parenthesized_type"
+    ) {
+        ty = ty
+            .named_children(&mut ty.walk())
+            .find(|c| c.kind() != "type_modifiers")?;
     }
     let name = ty
         .named_children(&mut ty.walk())

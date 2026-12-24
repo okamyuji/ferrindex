@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, TreeCursor};
 
 use crate::extract::Def;
-use crate::lang::{Lang, tags_config};
+use crate::lang::{Lang, parses_safely, tags_config};
 
 pub const REF_PLAIN: u8 = 0;
 pub const REF_CALL: u8 = 1;
@@ -58,9 +58,9 @@ const INHERIT_WORDS: [&str; 10] = [
     "interfaces",
 ];
 
-/// UTF-8 でない入力と Markdown は空を返す。
+/// UTF-8 でない入力、文法に渡せない入力、Markdown は空を返す。
 pub fn extract_refs(lang: Lang, src: &[u8], defs: &[Def]) -> Vec<Ref> {
-    if std::str::from_utf8(src).is_err() {
+    if std::str::from_utf8(src).is_err() || !parses_safely(lang, src) {
         return Vec::new();
     }
     scan(lang, src, defs).unwrap_or_default()

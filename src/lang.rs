@@ -71,6 +71,14 @@ pub fn lang_of(path: &Path) -> Option<Lang> {
         .map(|&(lang, _)| lang)
 }
 
+/// Kotlin の文法の scanner は、文字列の入れ子がこの段数を超えるとプロセスごと abort する。
+const KOTLIN_STRING_DEPTH: usize = 512;
+
+/// 文法に渡してよい入力か。入れ子の文字列は `$` の補間の中にしか書けないので、`$` の数で段数を抑える。
+pub fn parses_safely(lang: Lang, src: &[u8]) -> bool {
+    lang != Lang::Kotlin || src.iter().filter(|&&b| b == b'$').count() < KOTLIN_STRING_DEPTH
+}
+
 /// 同梱の tags.scm が捕捉しない定義。struct と enum は Rust の tags.scm に合わせて class にする。
 /// ローカル関数の container は囲む型になる（メソッドは container にならない）。
 /// 索引の指紋に入れるので、変えると既存の索引は作り直される。

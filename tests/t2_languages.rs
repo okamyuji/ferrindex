@@ -907,6 +907,10 @@ fn kotlin_extensions_get_the_receiver_type() {
         ("fun <T> List<T>.f() {}\n", Some("List")),
         ("fun Outer.Inner.f() {}\n", Some("Inner")),
         ("val String?.f: Int get() = 1\n", Some("String")),
+        ("fun @receiver:Ann String.f() {}\n", Some("String")),
+        ("fun @Ann(1) String.f() {}\n", Some("String")),
+        ("fun (String).f() {}\n", Some("String")),
+        ("fun ((String?)).f() {}\n", Some("String")),
         ("fun f(): Foo = x\n", None),
         ("fun (() -> Unit).f() {}\n", None),
         ("class Dsl {\n    fun String.f() {}\n}\n", Some("String")),
@@ -926,4 +930,18 @@ fn kotlin_named_companion_is_a_class_and_holds_its_members() {
         container_of(Lang::Kotlin, src, "Factory").as_deref(),
         Some("C")
     );
+}
+
+/// 文法の scanner は文字列の入れ子が512段を超えると abort する。段数は `$` の数を超えて深くならない。
+#[test]
+fn kotlin_files_with_too_many_interpolations_are_not_parsed() {
+    let src = |n: usize| format!("fun f() {{}}\nval s = {}", "\"${".repeat(n));
+    assert!(!defs_of(Lang::Kotlin, &src(511)).is_empty());
+    for n in [512, 513, 5000] {
+        assert!(defs_of(Lang::Kotlin, &src(n)).is_empty(), "{n}");
+        assert!(ferrindex::refs::extract_refs(Lang::Kotlin, src(n).as_bytes(), &[]).is_empty());
+    }
+    // ほかの言語の `$` は数えない
+    let js = format!("function f() {{}}\n`{}`;\n", "${a}".repeat(600));
+    assert!(!defs_of(Lang::JavaScript, &js).is_empty());
 }
