@@ -125,33 +125,53 @@ fn name_match(
 /// 名前一致は呼び先の定義を区別しない。結果をそのまま答えに使われないよう、混ざりうるときに知らせる。
 fn ambiguity_note(ctx: &Ctx, view: &View, term: &str, err: &mut impl Write) -> Res<()> {
     let name = last_segment(term);
-    // 未信頼では --precise もサーバーを起動しない。Claude は trust を実行できないので、利用者の手順を示す。
-    // 一覧が読めなくても名前一致の結果は返す。読めない理由は --precise が示す。
-    let how = if trust::is_trusted(&ctx.root).unwrap_or(false) {
-        "絞るには --precise を使ってください"
-    } else {
-        "絞るには、利用者が端末で `ferrindex trust` を実行してから --precise を使います"
-    };
+    let section = kind_id("section");
+    let mut defs = resolve_exact(view, &name).map_err(|c| corrupt(c, ctx))?;
+    defs.retain(|d| d.kind != section);
     if name != term {
+        // --precise が問うのは修飾した名前の定義
+        let own = resolve_exact(view, term).map_err(|c| corrupt(c, ctx))?;
+        let how = precise_hint(ctx, &own);
         writeln!(
             err,
             "ferrindex: 名前一致では {term} の修飾を使わず、{name} の呼び出しをすべて出します。{how}"
         )?;
-        return Ok(());
-    }
-    let section = kind_id("section");
-    let defs = resolve_exact(view, &name)
-        .map_err(|c| corrupt(c, ctx))?
-        .iter()
-        .filter(|d| d.kind != section)
-        .count();
-    if defs > 1 {
+    } else if defs.len() > 1 {
+        let how = precise_hint(ctx, &defs);
         writeln!(
             err,
-            "ferrindex: {name} の定義が{defs}件あります。名前一致なので、どの定義への呼び出しかを区別しません。{how}"
+            "ferrindex: {name} の定義が{}件あります。名前一致なので、どの定義への呼び出しかを区別しません。{how}",
+            defs.len()
         )?;
     }
     Ok(())
+}
+
+/// 絞り方の案内。どの定義の言語にもサーバーが無ければ、--precise では絞れないので空。
+/// 未信頼では --precise もサーバーを起動しない。Claude は trust を実行できないので、利用者の手順を示す。
+/// 一覧が読めなくても名前一致の結果は返す。読めない理由は --precise が示す。
+fn precise_hint(ctx: &Ctx, defs: &[Found]) -> &'static str {
+    if serverless(defs).is_some() {
+        ""
+    } else if trust::is_trusted(&ctx.root).unwrap_or(false) {
+        "絞るには --precise を使ってください"
+    } else {
+        "絞るには、利用者が端末で `ferrindex trust` を実行してから --precise を使います"
+    }
+}
+
+/// 定義がどれも言語サーバーの無い言語にあれば、その最初の言語。
+fn serverless(defs: &[Found]) -> Option<Lang> {
+    let first = lang_at(defs.first()?);
+    first.filter(|_| defs.iter().all(is_serverless))
+}
+
+fn is_serverless(d: &Found) -> bool {
+    lang_at(d).is_some_and(|l| !lsp::has_server(l))
+}
+
+fn lang_at(d: &Found) -> Option<Lang> {
+    lang_of(Path::new(OsStr::from_bytes(&d.path)))
 }
 
 const GO_NEEDS_PRECISE: &str =
@@ -159,10 +179,7 @@ const GO_NEEDS_PRECISE: &str =
 
 /// Go は型がインターフェースを暗黙に満たすので、名前では継承の関係が分からない。
 fn only_go(defs: &[Found]) -> bool {
-    !defs.is_empty()
-        && defs
-            .iter()
-            .all(|d| lang_of(Path::new(OsStr::from_bytes(&d.path))) == Some(Lang::Go))
+    !defs.is_empty() && defs.iter().all(|d| lang_at(d) == Some(Lang::Go))
 }
 
 /// `Foo.bar` と `Foo::bar` は `bar` を探す。`resolve` と同じ分け方にする。
@@ -191,31 +208,96 @@ fn precise_lines(
     term: &str,
     limit: usize,
 ) -> Res<Result<Shown, String>> {
+    let checks_calls = asks_calls(kind);
+    let name = asked_name(kind, term);
+    let (asked, own) = match asked_defs(ctx, view, term, &name)? {
+        Ok(v) => v,
+        Err(why) => return Ok(Err(why)),
+    };
+    let (mut found, mut all) = match ask_servers(ctx, kind, &asked, own) {
+        Ok(v) => v,
+        Err(why) => return Ok(Err(why)),
+    };
+    let root = canonical_root(ctx);
+    // `<根>/../x` も `strip_prefix` を通るので、`..` を含む位置は根の外として捨てる。
+    found.retain(|l| inside(&root, &l.path));
+    all.retain(|l| inside(&root, &l.path));
+    if kind == RefKind::Refs {
+        drop_declarations(&mut found, &asked, &root);
+    }
+    found.sort();
+    found.dedup();
+    if checks_calls {
+        if !found.is_empty()
+            && misses_a_call(view, &name, &root, &all).map_err(|c| corrupt(c, ctx))?
+        {
+            return Ok(Err(
+                "言語サーバーが取り込みや別名経由の呼び出しを返していません".to_string(),
+            ));
+        }
+    } else {
+        found = match checked_types(ctx, view, kind, term, &asked[..own], found)? {
+            Ok(v) => v,
+            Err(why) => return Ok(Err(why)),
+        };
+    }
+    Ok(Ok(located(ctx, &root, &found, row_kind(kind), limit)?))
+}
+
+/// 名前だけで探す（修飾を使わない）種類か。
+fn asks_calls(kind: RefKind) -> bool {
+    matches!(kind, RefKind::Refs | RefKind::Callers)
+}
+
+fn asked_name(kind: RefKind, term: &str) -> String {
+    if asks_calls(kind) {
+        last_segment(term)
+    } else {
+        term.to_string()
+    }
+}
+
+/// 答えの行に出す参照の種類。
+fn row_kind(kind: RefKind) -> u8 {
+    match kind {
+        RefKind::Refs => REF_PLAIN,
+        RefKind::Callers => REF_CALL,
+        RefKind::Impls | RefKind::Supers => REF_INHERIT,
+    }
+}
+
+/// サーバーに問う定義と、そのうち答えを出す `term` の定義の数（先頭に並ぶ）。
+/// 修飾の無い名前の呼び出しは、どれもその名前のどれかの定義を指すはず。修飾した名前でも
+/// 修飾の無い名前 `name` の定義すべてに問うて網羅を確かめ、修飾した定義の答えだけを出す。
+fn asked_defs(
+    ctx: &Ctx,
+    view: &View,
+    term: &str,
+    name: &str,
+) -> Res<Result<(Vec<Found>, usize), String>> {
+    // Markdown の見出しには言語サーバーが無い。コードの定義だけを問う。
+    let section = kind_id("section");
+    let mut asked = resolve_exact(view, term).map_err(|c| corrupt(c, ctx))?;
+    asked.retain(|d| d.kind != section);
+    // 信頼しても絞れない言語で `ferrindex trust` を勧めない。
+    if let Some(lang) = serverless(&asked) {
+        let server = lsp::server_name(lang);
+        return Ok(Err(format!("{server}: {}", lsp::LspError::Unsupported)));
+    }
     if !trust::is_trusted(&ctx.root)? {
         return Ok(Err(
             "このリポジトリは信頼されていません。`ferrindex trust` を端末で実行すると使えます"
                 .to_string(),
         ));
     }
-    let mut defs = resolve_exact(view, term).map_err(|c| corrupt(c, ctx))?;
-    // Markdown の見出しには言語サーバーが無い。コードの定義だけを問う。
-    let section = kind_id("section");
-    defs.retain(|d| d.kind != section);
-    if defs.is_empty() {
+    let own = asked.len();
+    if own == 0 {
         return Ok(Err(format!("{term}の定義が見つかりません")));
     }
-    // 修飾の無い名前の呼び出しは、どれもその名前のどれかの定義を指すはず。修飾した名前でも
-    // 修飾の無い名前の定義すべてに問うて網羅を確かめ、修飾した定義（`asked` の先頭）の答えだけを出す。
-    let checks_calls = matches!(kind, RefKind::Refs | RefKind::Callers);
-    let name = if checks_calls {
-        last_segment(term)
-    } else {
-        term.to_string()
-    };
-    let mut asked = defs.clone();
     if name != term {
-        let mut more = resolve_exact(view, &name).map_err(|c| corrupt(c, ctx))?;
-        more.retain(|d| d.kind != section && !defs.contains(d));
+        let mut more = resolve_exact(view, name).map_err(|c| corrupt(c, ctx))?;
+        // サーバーの無い言語の定義には問えない。その言語からの呼び出しは、後の網羅の確認で漏れになる
+        more.retain(|d| d.kind != section && !asked.contains(d) && !is_serverless(d));
         asked.extend(more);
     }
     if asked.len() > PRECISE_MAX_DEFS {
@@ -224,6 +306,16 @@ fn precise_lines(
             asked.len()
         )));
     }
+    Ok(Ok((asked, own)))
+}
+
+/// 先頭 `own` 件の定義への答えと、全部の答え。
+fn ask_servers(
+    ctx: &Ctx,
+    kind: RefKind,
+    asked: &[Found],
+    own: usize,
+) -> Result<(Vec<Location>, Vec<Location>), String> {
     let method = match kind {
         RefKind::Refs => Method::References,
         RefKind::Callers => Method::IncomingCalls,
@@ -236,66 +328,65 @@ fn precise_lines(
         let file = Path::new(OsStr::from_bytes(&d.path));
         // 索引の定義はどれも言語の決まるファイルにある。Markdown はサーバーが無いと答える。
         let lang = lang_of(file).unwrap_or(Lang::Markdown);
-        match lsp::query(&ctx.root, lang, file, d.line, d.col, method, deadline) {
-            Ok(locs) => {
-                if i < defs.len() {
-                    found.extend(locs.iter().cloned());
-                }
-                all.extend(locs);
-            }
-            Err(e) => return Ok(Err(format!("{}: {e}", lsp::server_name(lang)))),
+        let locs = lsp::query(&ctx.root, lang, file, d.line, d.col, method, deadline)
+            .map_err(|e| format!("{}: {e}", lsp::server_name(lang)))?;
+        if i < own {
+            found.extend(locs.iter().cloned());
         }
+        all.extend(locs);
     }
-    let root = canonical_root(ctx);
-    // `<根>/../x` も `strip_prefix` を通るので、`..` を含む位置は根の外として捨てる。
-    found.retain(|l| inside(&root, &l.path));
-    all.retain(|l| inside(&root, &l.path));
-    if kind == RefKind::Refs {
-        // solargraph は includeDeclaration: false でも定義の名前の位置を返す。
-        found.retain(|l| {
-            !asked.iter().any(|d| {
-                (l.line, l.col) == (d.line, d.col)
-                    && l.path
-                        .strip_prefix(&root)
-                        .is_ok_and(|r| r.as_os_str().as_bytes() == d.path)
-            })
-        });
+    Ok((found, all))
+}
+
+/// solargraph は includeDeclaration: false でも定義の名前の位置を返す。
+fn drop_declarations(found: &mut Vec<Location>, asked: &[Found], root: &Path) {
+    found.retain(|l| {
+        !asked.iter().any(|d| {
+            (l.line, l.col) == (d.line, d.col)
+                && l.path
+                    .strip_prefix(root)
+                    .is_ok_and(|r| r.as_os_str().as_bytes() == d.path)
+        })
+    });
+}
+
+/// `impls` と `supers` の答えに継承の漏れが無いかを確かめ、`impls` では問うた型そのものを除く。
+fn checked_types(
+    ctx: &Ctx,
+    view: &View,
+    kind: RefKind,
+    term: &str,
+    defs: &[Found],
+    found: Vec<Location>,
+) -> Res<Result<Vec<Location>, String>> {
+    if found.is_empty() {
+        return Ok(Ok(found));
     }
-    found.sort();
-    found.dedup();
-    if checks_calls
-        && !found.is_empty()
-        && misses_a_call(view, &name, &root, &all).map_err(|c| corrupt(c, ctx))?
-    {
-        return Ok(Err(
-            "言語サーバーが取り込みや別名経由の呼び出しを返していません".to_string(),
-        ));
+    let types = types_at(ctx, &canonical_root(ctx), &found)?;
+    if misses_an_inherit(ctx, view, kind, term, defs, &types)? {
+        return Ok(Err("言語サーバーが継承の一部を返していません".to_string()));
     }
-    if matches!(kind, RefKind::Impls | RefKind::Supers) && !found.is_empty() {
-        let types = types_at(ctx, &root, &found)?;
-        if misses_an_inherit(ctx, view, kind, term, &defs, &types)? {
-            return Ok(Err("言語サーバーが継承の一部を返していません".to_string()));
-        }
-        // 問うた型そのものを実装として返すサーバーがある。
-        let queried: HashSet<(&[u8], &[u8])> =
-            defs.iter().map(|d| (&d.path[..], &d.name[..])).collect();
-        let is_queried = |t: &Option<(Vec<u8>, String)>| {
-            t.as_ref()
-                .is_some_and(|(p, n)| queried.contains(&(&p[..], n.as_bytes())))
-        };
-        found = found
-            .into_iter()
-            .zip(&types)
-            .filter(|(_, t)| kind == RefKind::Supers || !is_queried(t))
-            .map(|(l, _)| l)
-            .collect();
-    }
-    let plain = match kind {
-        RefKind::Refs => REF_PLAIN,
-        RefKind::Callers => REF_CALL,
-        RefKind::Impls | RefKind::Supers => REF_INHERIT,
+    Ok(Ok(if kind == RefKind::Impls {
+        without_queried(found, &types, defs)
+    } else {
+        found
+    }))
+}
+
+/// 問うた型そのものを実装として返すサーバーがあるので除く。
+fn without_queried(found: Vec<Location>, types: &[TypeAt], defs: &[Found]) -> Vec<Location> {
+    let queried: HashSet<(&[u8], &[u8])> =
+        defs.iter().map(|d| (&d.path[..], &d.name[..])).collect();
+    let is_queried = |t: &TypeAt| {
+        t.as_ref()
+            .is_some_and(|(p, n)| queried.contains(&(&p[..], n.as_bytes())))
     };
-    Ok(Ok(located(ctx, &root, &found, plain, limit)?))
+    found
+        .into_iter()
+        .zip(types)
+        .filter(|(_, t)| !is_queried(t))
+        .map(|(l, _)| l)
+        .collect()
 }
 
 /// 型の定義の（パス、名前）。

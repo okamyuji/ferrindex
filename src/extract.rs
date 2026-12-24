@@ -3,7 +3,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Parser};
 use tree_sitter_tags::TagsContext;
 
-use crate::lang::{Lang, kind_id, tags_config};
+use crate::lang::{Lang, kind_id, parses_safely, tags_config};
 use crate::markdown;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +26,9 @@ pub fn extract(lang: Lang, src: &[u8]) -> Vec<Def> {
     };
     if lang == Lang::Markdown {
         return markdown::headings(text);
+    }
+    if !parses_safely(lang, src) {
+        return Vec::new();
     }
     tag_defs(lang, src).unwrap_or_default()
 }
@@ -122,56 +125,86 @@ fn containers(defs: &[Def], names: &[Range<usize>], labels: &[String]) -> Vec<Op
 }
 
 /// 型の本体の外に書かれるメソッドの所属型（Rust の impl、Go のレシーバ、C++ の `A::f`、
-/// Swift の extension、Lua の `T.f` / `T:f`、Ruby の `def T.f`、JS の `T.prototype.f = ...`）。
+/// Swift の extension、Kotlin の拡張関数と拡張プロパティ、Lua の `T.f` / `T:f`、Ruby の `def T.f`、JS の `T.prototype.f = ...`）。
 fn outer_type(lang: Lang, body: Node<'_>, name: Node<'_>, src: &[u8]) -> Option<String> {
     let owner = match lang {
-        Lang::Rust => {
-            let imp = body
-                .parent()
-                .filter(|p| p.kind() == "declaration_list")?
-                .parent()
-                .filter(|p| p.kind() == "impl_item")?;
-            imp.child_by_field_name("type")?
-        }
-        // レシーバ名ではなく型だけを見る
-        Lang::Go => body
-            .child_by_field_name("receiver")?
-            .named_child(0)?
-            .child_by_field_name("type")?,
-        Lang::Cpp => name
-            .parent()
-            .filter(|p| p.kind() == "qualified_identifier")?
-            .child_by_field_name("scope")?,
-        Lang::Swift => ancestor(body, |p| {
-            matches!(p.kind(), "class_declaration" | "protocol_declaration")
-        })?
-        .child_by_field_name("name")?,
-        Lang::Lua => {
-            let table = name
-                .parent()
-                .filter(|p| matches!(p.kind(), "dot_index_expression" | "method_index_expression"))?
-                .child_by_field_name("table")?;
-            // `a.b.f` の所属は最も近い `b`
-            table.child_by_field_name("field").unwrap_or(table)
-        }
-        // `def self.f` の object は self なので型名が見つからず、囲む class のままになる
-        Lang::Ruby => match name.parent().filter(|p| p.kind() == "scope_resolution") {
-            // `class A::B::C` の所属は `A.B`。`::` は検索語と同じ `.` にそろえる
-            Some(path) => {
-                let scope = path.child_by_field_name("scope")?;
-                let text = String::from_utf8_lossy(&src[scope.byte_range()]);
-                return Some(text.trim_start_matches("::").replace("::", "."));
-            }
-            None => body.child_by_field_name("object")?,
-        },
+        Lang::Rust => rust_impl_type(body),
+        Lang::Go => go_receiver_type(body),
+        Lang::Cpp => parent_field(name, &["qualified_identifier"], "scope"),
+        Lang::Swift => swift_type(body),
+        Lang::Kotlin => return kotlin_receiver(body, src),
+        Lang::Lua => lua_table(name),
+        Lang::Ruby => return ruby_owner(body, name, src),
         // `Foo.prototype.f` の最初の識別子は Foo
-        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => name
-            .parent()
-            .filter(|p| p.kind() == "member_expression")?
-            .child_by_field_name("object")?,
-        _ => return None,
-    };
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
+            parent_field(name, &["member_expression"], "object")
+        }
+        _ => None,
+    }?;
     first_type_name(owner, src, lang)
+}
+
+/// 親の種類が `kinds` のどれかなら、親の `field`。
+fn parent_field<'a>(n: Node<'a>, kinds: &[&str], field: &str) -> Option<Node<'a>> {
+    n.parent()
+        .filter(|p| kinds.contains(&p.kind()))?
+        .child_by_field_name(field)
+}
+
+fn rust_impl_type(body: Node<'_>) -> Option<Node<'_>> {
+    let list = body.parent().filter(|p| p.kind() == "declaration_list")?;
+    parent_field(list, &["impl_item"], "type")
+}
+
+fn swift_type(body: Node<'_>) -> Option<Node<'_>> {
+    ancestor(body, |p| {
+        matches!(p.kind(), "class_declaration" | "protocol_declaration")
+    })?
+    .child_by_field_name("name")
+}
+
+/// レシーバ名ではなく型だけを見る。
+fn go_receiver_type(body: Node<'_>) -> Option<Node<'_>> {
+    body.child_by_field_name("receiver")?
+        .named_child(0)?
+        .child_by_field_name("type")
+}
+
+/// `a.b.f` の所属は最も近い `b`。
+fn lua_table(name: Node<'_>) -> Option<Node<'_>> {
+    let kinds = ["dot_index_expression", "method_index_expression"];
+    let table = parent_field(name, &kinds, "table")?;
+    Some(table.child_by_field_name("field").unwrap_or(table))
+}
+
+/// `def self.f` の object は self なので型名が見つからず、囲む class のままになる。
+fn ruby_owner(body: Node<'_>, name: Node<'_>, src: &[u8]) -> Option<String> {
+    let Some(path) = name.parent().filter(|p| p.kind() == "scope_resolution") else {
+        return first_type_name(body.child_by_field_name("object")?, src, Lang::Ruby);
+    };
+    // `class A::B::C` の所属は `A.B`。`::` は検索語と同じ `.` にそろえる
+    let scope = path.child_by_field_name("scope")?;
+    let text = String::from_utf8_lossy(&src[scope.byte_range()]);
+    Some(text.trim_start_matches("::").replace("::", "."))
+}
+
+/// `fun A.B<T>.f()` の `B`。関数型のレシーバは名前を持たないので None。
+fn kotlin_receiver(decl: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut ty = decl.child_by_field_name("receiver")?;
+    // 注釈、コメント、`?`、括弧を外す
+    while matches!(
+        ty.kind(),
+        "receiver_type" | "nullable_type" | "parenthesized_type"
+    ) {
+        ty = ty
+            .named_children(&mut ty.walk())
+            .find(|c| c.kind() != "type_modifiers" && !c.is_extra())?;
+    }
+    let name = ty
+        .named_children(&mut ty.walk())
+        .filter(|c| c.kind() == "type_identifier")
+        .last()?;
+    Some(String::from_utf8_lossy(&src[name.byte_range()]).into_owned())
 }
 
 /// 型名の探索で辿る段数の上限。深く入れ子にした入力でスタックや時間を使い切らないため。

@@ -27,7 +27,8 @@ pub struct ServerSpec {
     pub env: Vec<(&'static str, OsString)>,
 }
 
-/// 言語、didOpen の languageId、起動コマンド。Markdown には言語サーバーが無いので載せない。
+/// 言語、didOpen の languageId、起動コマンド。Markdown には言語サーバーが無く、Kotlin の kotlin-lsp は
+/// 起動するだけで EULA への同意を記録するので、どちらも載せない。
 const COMMANDS: [(Lang, &str, &str, &[&str]); 14] = [
     (Lang::Rust, "rust", "rust-analyzer", &[]),
     (Lang::Go, "go", "gopls", &[]),
@@ -68,9 +69,18 @@ fn command_of(lang: Lang) -> Option<(&'static str, &'static [&'static str])> {
     row(lang).map(|&(_, _, name, args)| (name, args))
 }
 
-/// 利用者に見せるサーバーの名前。
+/// `--precise` で問い合わせる言語サーバーがあるか。
+pub fn has_server(lang: Lang) -> bool {
+    row(lang).is_some()
+}
+
+/// 利用者に見せるサーバーの名前。サーバーの無い言語は言語の名前。
 pub fn server_name(lang: Lang) -> &'static str {
-    command_of(lang).map_or("Markdown", |c| c.0)
+    match command_of(lang) {
+        Some((name, _)) => name,
+        None if lang == Lang::Kotlin => "Kotlin",
+        None => "Markdown",
+    }
 }
 
 /// `initialize` の `initializationOptions`。jdtls は既定で自動ビルドの結果（target/）を
@@ -164,7 +174,7 @@ pub fn install_command(lang: Lang) -> &'static str {
         Lang::Swift => "xcode-select --install",
         Lang::Lua => "brew install lua-language-server",
         Lang::Dart => "brew install dart-lang/dart/dart",
-        Lang::Markdown => "",
+        Lang::Kotlin | Lang::Markdown => "",
     }
 }
 
@@ -183,7 +193,7 @@ fn spec_in(
     java_homes: impl IntoIterator<Item = PathBuf>,
     dotnet_roots: impl IntoIterator<Item = PathBuf>,
 ) -> Result<ServerSpec, LspError> {
-    let (name, args) = command_of(lang).ok_or(LspError::Unsupported("Markdown"))?;
+    let (name, args) = command_of(lang).ok_or(LspError::Unsupported)?;
     let program = dirs
         .iter()
         .map(|d| d.join(name))
@@ -291,7 +301,7 @@ mod tests {
         for lang in Lang::ALL {
             assert_eq!(
                 install_command(lang).is_empty(),
-                lang == Lang::Markdown,
+                !has_server(lang),
                 "{lang:?}"
             );
         }
@@ -327,14 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn every_language_but_markdown_has_a_command() {
+    fn only_markdown_and_kotlin_have_no_command() {
         for lang in Lang::ALL {
-            assert_eq!(
-                command_of(lang).is_none(),
-                lang == Lang::Markdown,
-                "{lang:?}"
-            );
+            let bare = matches!(lang, Lang::Markdown | Lang::Kotlin);
+            assert_eq!(has_server(lang), !bare, "{lang:?}");
         }
+        assert_eq!(server_name(Lang::Kotlin), "Kotlin");
+        assert_eq!(server_name(Lang::Markdown), "Markdown");
         assert_eq!(command_of(Lang::Ruby), Some(("solargraph", &["stdio"][..])));
         assert_eq!(language_id(Lang::Tsx), "typescriptreact");
         assert_eq!(language_id(Lang::Markdown), "markdown");

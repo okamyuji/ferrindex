@@ -148,6 +148,7 @@ src/cli/alias.rs  ~2806  CLI aliases (`awscli/alias.py`): the `[toplevel]` alias
 `refs`、`callers`、`impls`、`supers`は既定で名前の一致を使うので、同じ名前の別の定義への参照も混ざります。
 `Foo.bar`と修飾しても結果は`bar`の呼び出しすべてです。
 同じ名前の定義が複数あるときと修飾した名前を渡したときは、標準エラー出力に`--precise`を勧める注意が出ます。
+言語サーバーに対応していない言語（Kotlin）の定義だけなら、注意は出ますが`--precise`は勧めません。
 信頼していないリポジトリでこの注意が勧めるのは、端末で`ferrindex trust`を実行してから使う手順です。
 
 `--precise`を付けるとferrindexは言語サーバーを起動して結果を絞り込み、終わればサーバーを止めます。
@@ -233,6 +234,8 @@ ferrindexはサーバーをPATHと`~/.dotnet/tools`から探します。
 | Lua | lua-language-server | `callers`は常に名前の一致に戻ります。 |
 | Dart | dart language-server | |
 
+Kotlinは言語サーバーに対応していないので、`--precise`を付けても名前の一致に戻ります。
+
 `ferrindex servers`はインデックスにある言語ごとのインストール状況をタブ区切りで出します。
 1行目は見出しで、2行目から言語が1行ずつ続きます。
 
@@ -245,8 +248,8 @@ ferrindexはサーバーをPATHと`~/.dotnet/tools`から探します。
 | `prerequisite` | 上の表の「必要なもの」が揃えば`ok`、揃わなければ足りないもの |
 | `install` | macOSでサーバーをインストールするコマンド |
 
-Markdownにはサーバーが無いので出力されません。
-コードのファイルが無ければ見出しだけを出し、終了コード1で終わります。
+MarkdownとKotlinにはサーバーが無いので出力されません。
+言語サーバーのある言語のファイルが無ければ見出しだけを出し、終了コード1で終わります。
 インデックスが使えないときは終了コード3です。
 
 ```text
@@ -288,12 +291,18 @@ ferrindexは検索のたびに全ファイルの更新時刻を調べ、変わ�
 
 ## 対応言語
 
-Rust、Python、TypeScript（TSXを含む）、JavaScript、Go、Ruby、Java、C、C++、C#、Swift、Dart、Lua、Markdownに対応しています。
+Rust、Python、TypeScript（TSXを含む）、JavaScript、Go、Ruby、Java、C、C++、C#、Swift、Dart、Lua、Kotlin、Markdownに対応しています。
 
 なお、次の定義は抽出できません。
 
 - Dartのabstractメソッド
 - C++のクラス外定義`A<T>::f`と`A::B::f`
+- Kotlinの分割宣言`val (a, b) = …`、`actual typealias`、コンテキストレシーバの付いた宣言、バッククォートで囲まない日本語などの名前
+- `$`が512個以上あるKotlinファイルの定義と参照
+
+Kotlinの文法が読めない書き方があると、そのファイルの前後の定義が欠けたり、名前や所属の型を取り違えたりする場合があります。
+`callers`と`refs`からも、`override`のようなキーワードと同じ名前の関数の呼び出しなどが注意なしで欠落します。
+Kotlinで関数の削除や改名をする前は、`rg`でも呼び出し元を確かめてください。
 
 `map`の概要は先頭20行にある最初のコメント、見出し、Pythonのdocstringから取ります。
 

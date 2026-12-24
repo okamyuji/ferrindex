@@ -1232,3 +1232,93 @@ fn types_of_precise_answers_take_linear_time() {
     // 線形なら 4 倍、二乗なら 16 倍。揺れを見込んで 8 倍で切る
     assert!(large < small * 8, "{small:?} -> {large:?}");
 }
+
+fn two_kotlin_defs() -> Repo {
+    let r = Repo::new();
+    r.write(
+        "a.kt",
+        "class A {\n    fun bar() {}\n}\n\nclass B {\n    fun bar() {}\n}\n",
+    );
+    r.write("use.kt", "fun user(a: A) {\n    a.bar()\n}\n");
+    r
+}
+
+/// Kotlin は言語サーバーに対応しないので、絞れない `--precise` を勧めない。
+#[test]
+fn kotlin_ambiguity_notes_do_not_suggest_precise() {
+    let r = two_kotlin_defs();
+    let o = r.run(&["callers", "bar"]);
+    assert_eq!(o.lines(), ["use.kt:2:7 call in user\ta.bar()"]);
+    assert_eq!(o.err, format!("{AMBIGUOUS_NOTE}\n"));
+    let o = r.run(&["callers", "A.bar"]);
+    assert_eq!(
+        o.err,
+        "ferrindex: 名前一致では A.bar の修飾を使わず、bar の呼び出しをすべて出します。\n"
+    );
+}
+
+#[test]
+fn ambiguity_across_kotlin_and_another_language_still_suggests_precise() {
+    let r = two_kotlin_defs();
+    r.write("lib.rs", common::SAMPLE);
+    assert!(r.run(&["callers", "bar"]).err.contains(UNTRUSTED_HOW));
+    // 修飾した名前の定義が Kotlin だけなら絞れない
+    let o = r.run(&["callers", "A.bar"]);
+    assert!(!o.err.contains("--precise"), "{}", o.err);
+    let o = r.run(&["callers", "Foo.bar"]);
+    assert!(o.err.contains(UNTRUSTED_HOW), "{}", o.err);
+}
+
+#[test]
+fn an_unused_kotlin_namesake_does_not_block_a_precise_answer() {
+    let r = two_bars();
+    r.write("unused.kt", "fun bar() {}\n");
+    let o = precise(
+        &r,
+        &[(
+            "FAKE_REFS",
+            r#"{"2 7": [["u.rs", 1, 6]], "6 7": [["u.rs", 2, 6]]}"#,
+        )],
+        &["refs", "Baz.bar", "--precise"],
+    );
+    assert_eq!(o.err, "");
+    assert_eq!(o.lines(), ["u.rs:3:7 call in u\ty.bar();"]);
+}
+
+/// Kotlin から呼ばれていれば、その呼び出しがどちらの `bar` かを確かめられないので名前一致に戻る。
+#[test]
+fn a_kotlin_call_to_the_name_still_falls_back() {
+    let r = two_bars();
+    r.write("used.kt", "fun bar() {}\nfun k() {\n    bar()\n}\n");
+    let o = precise(
+        &r,
+        &[(
+            "FAKE_REFS",
+            r#"{"2 7": [["u.rs", 1, 6]], "6 7": [["u.rs", 2, 6]]}"#,
+        )],
+        &["refs", "Baz.bar", "--precise"],
+    );
+    assert!(o.err.contains("名前一致の結果です（未確定）"), "{}", o.err);
+    assert_eq!(o.lines().len(), 3, "{}", o.out);
+}
+
+#[test]
+fn kotlin_precise_says_why_and_falls_back_to_name_matches() {
+    let r = two_kotlin_defs();
+    // 信頼しても絞れないので、未信頼でも `ferrindex trust` を勧めない
+    for trusted in [false, true] {
+        if trusted {
+            r.trust();
+        }
+        let o = r.run(&["callers", "bar", "--precise"]);
+        assert_eq!(o.code, 0);
+        assert_eq!(o.lines(), ["use.kt:2:7 call in user\ta.bar()"]);
+        assert_eq!(
+            o.err.lines().next(),
+            Some(
+                "ferrindex: --precise: Kotlin: 言語サーバーに対応していない言語です。名前一致の結果です（未確定）"
+            ),
+            "{trusted}"
+        );
+    }
+}

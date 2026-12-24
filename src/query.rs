@@ -680,7 +680,7 @@ fn trust_root(cwd: &Path, on: bool, out: &mut impl Write) -> Res {
     Ok(true)
 }
 
-/// 索引にある言語ごとに、ファイル数と言語サーバーの導入状況をタブ区切りで出す。
+/// 言語サーバーのある言語ごとに、索引にあるファイル数とサーバーの導入状況をタブ区切りで出す。
 fn servers(root: &Path, view: &View, out: &mut impl Write) -> Res {
     let files = view.files();
     writeln!(
@@ -688,7 +688,7 @@ fn servers(root: &Path, view: &View, out: &mut impl Write) -> Res {
         "language\tfiles\tserver\tinstalled\tprerequisite\tinstall"
     )?;
     let mut any = false;
-    for lang in Lang::ALL.into_iter().filter(|&l| l != Lang::Markdown) {
+    for lang in Lang::ALL.into_iter().filter(|&l| lsp::has_server(l)) {
         let n = files.iter().filter(|(_, s)| s.lang == lang as u8).count();
         if n == 0 {
             continue;

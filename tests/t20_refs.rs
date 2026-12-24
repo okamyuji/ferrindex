@@ -23,7 +23,7 @@ const fn case(
     }
 }
 
-const CASES: [Case; 14] = [
+const CASES: [Case; 15] = [
     case(Lang::Rust, "rust/main.rs", 6, &[]),
     case(Lang::Go, "go/main.go", 8, &[]),
     case(Lang::Python, "python/main.py", 9, &[(4, REF_INHERIT)]),
@@ -47,6 +47,7 @@ const CASES: [Case; 14] = [
     case(Lang::Cpp, "cpp/main.cpp", 8, &[(4, REF_INHERIT)]),
     case(Lang::Swift, "swift/main.swift", 8, &[(4, REF_INHERIT)]),
     case(Lang::Lua, "lua/main.lua", 6, &[]),
+    case(Lang::Kotlin, "kotlin/Main.kt", 8, &[(4, REF_INHERIT)]),
     case(
         Lang::Dart,
         "dart/main.dart",
@@ -189,6 +190,7 @@ fn parentheses_around_the_callee_keep_it_a_call() {
         (Lang::Cpp, "void g() { (((target)))(); }\n"),
         (Lang::Lua, "(((target)))()\n"),
         (Lang::Dart, "void g() { (((target)))(); }\n"),
+        (Lang::Kotlin, "fun g() {\n    (((target)))()\n}\n"),
     ];
     for (lang, src) in cases {
         let found = targets(lang, src.as_bytes());
@@ -609,6 +611,11 @@ fn subscript_indexes_are_plain() {
             REF_CALL,
         ),
         (Lang::Swift, "func g() { handlers[target]() }\n", REF_CALL),
+        (
+            Lang::Kotlin,
+            "fun g() {\n    handlers[target]()\n}\n",
+            REF_CALL,
+        ),
         (Lang::Ruby, "x = handlers[target]\n", REF_PLAIN),
         // 添字の中のメンバー参照と括弧も、添字の一部
         (Lang::JavaScript, "handlers[o.target]();\n", REF_CALL),
@@ -695,4 +702,124 @@ fn unclosed_turbofish_scans_take_linear_time() {
     let large = best(8000);
     // 線形なら 4 倍、二乗なら 16 倍。揺れを見込んで 8 倍で切る
     assert!(large < small * 8, "{small:?} -> {large:?}");
+}
+
+#[test]
+fn kotlin_calls_reach_members_lambdas_and_templates() {
+    let found = kinds(
+        Lang::Kotlin,
+        "fun g() {\n    obj?.member(arg)\n    build { inside }\n    typed<T>()\n    \"$plain ${called()}\"\n    items.map(::pointed)\n    val r = Type::bound\n}\n",
+    );
+    for (name, kind) in [
+        ("obj", REF_PLAIN),
+        ("member", REF_CALL),
+        ("arg", REF_PLAIN),
+        ("build", REF_CALL),
+        ("inside", REF_PLAIN),
+        ("typed", REF_CALL),
+        ("T", REF_PLAIN),
+        ("plain", REF_PLAIN),
+        ("called", REF_CALL),
+        ("pointed", REF_PLAIN),
+        ("Type", REF_PLAIN),
+        ("bound", REF_PLAIN),
+    ] {
+        assert_eq!(kind_of(&found, name), kind, "{name}");
+    }
+}
+
+#[test]
+fn kotlin_infix_functions_are_calls_but_their_operands_are_not() {
+    let found = kinds(
+        Lang::Kotlin,
+        "fun g() {\n    left shouldBe right\n    a.b to c.d\n}\n",
+    );
+    for (name, kind) in [
+        ("left", REF_PLAIN),
+        ("shouldBe", REF_CALL),
+        ("right", REF_PLAIN),
+        ("a", REF_PLAIN),
+        ("b", REF_PLAIN),
+        ("to", REF_CALL),
+        ("c", REF_PLAIN),
+        ("d", REF_PLAIN),
+    ] {
+        assert_eq!(kind_of(&found, name), kind, "{name}");
+    }
+}
+
+#[test]
+fn kotlin_supertypes_inherit_but_delegates_and_annotations_do_not() {
+    let found = kinds(
+        Lang::Kotlin,
+        "@Marked(1)\nclass C(p: P) : Base(p0), Iface<T>, Role by impl, Other by make()\n\nval o = object : Anon {\n}\n",
+    );
+    for (name, kind) in [
+        ("Marked", REF_PLAIN),
+        ("P", REF_PLAIN),
+        ("Base", REF_INHERIT),
+        ("p0", REF_PLAIN),
+        ("Iface", REF_INHERIT),
+        ("T", REF_PLAIN),
+        ("Role", REF_INHERIT),
+        ("impl", REF_PLAIN),
+        ("Other", REF_INHERIT),
+        ("make", REF_CALL),
+        ("Anon", REF_INHERIT),
+    ] {
+        assert_eq!(kind_of(&found, name), kind, "{name}");
+    }
+}
+
+/// `Outer.Inner` を継ぐとき、継承するのは `Inner` だけ。
+#[test]
+fn qualified_supertypes_inherit_only_the_last_name() {
+    for (lang, src) in [
+        (Lang::Kotlin, "class C : Outer.Inner()\n"),
+        (Lang::Kotlin, "class C : Outer . Inner<T>\n"),
+        (Lang::Kotlin, "class C : Outer<T>.Inner()\n"),
+        (Lang::Kotlin, "class C : Outer /* n */ .Inner()\n"),
+        (Lang::Kotlin, "class C : Outer.Inner /* n */ ()\n"),
+        (Lang::Swift, "class C: Outer.Inner {}\n"),
+    ] {
+        let found = kinds(lang, src);
+        assert_eq!(kind_of(&found, "Outer"), REF_PLAIN, "{lang:?} {src}");
+        assert_eq!(kind_of(&found, "Inner"), REF_INHERIT, "{lang:?} {src}");
+    }
+}
+
+#[test]
+fn comments_do_not_hide_the_kotlin_infix_function() {
+    for src in [
+        "fun g() {\n    left to /* n */ right\n}\n",
+        "fun g() {\n    left /* n */ to right\n}\n",
+        "fun g() {\n    left to right // n\n}\n",
+    ] {
+        let found = kinds(Lang::Kotlin, src);
+        assert_eq!(kind_of(&found, "left"), REF_PLAIN, "{src}");
+        assert_eq!(kind_of(&found, "to"), REF_CALL, "{src}");
+        assert_eq!(kind_of(&found, "right"), REF_PLAIN, "{src}");
+    }
+}
+
+#[test]
+fn swift_custom_operator_operands_are_not_calls() {
+    let found = kinds(Lang::Swift, "func g() { left <> right }\n");
+    assert_eq!(kind_of(&found, "left"), REF_PLAIN);
+    assert_eq!(kind_of(&found, "right"), REF_PLAIN);
+}
+
+/// 名前ごとに木の深さや兄弟の数だけ費やすと、この大きさで数分かかる。
+#[test]
+fn long_and_deep_kotlin_types_take_linear_time() {
+    let n = 40_000;
+    let deep = format!("class C : {}A{}\n", "A<".repeat(n), ">".repeat(n));
+    let flat = format!("class C : {}Last\n", "A.".repeat(n));
+    let started = std::time::Instant::now();
+    assert_eq!(refs_of(Lang::Kotlin, deep.as_bytes()).len(), n + 1);
+    let found = refs_of(Lang::Kotlin, flat.as_bytes());
+    assert_eq!(found.len(), n + 1);
+    assert!(found[..n].iter().all(|r| r.kind == REF_PLAIN));
+    assert_eq!(found[n].kind, REF_INHERIT);
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }

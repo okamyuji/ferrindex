@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, TreeCursor};
 
 use crate::extract::Def;
-use crate::lang::{Lang, tags_config};
+use crate::lang::{Lang, parses_safely, tags_config};
 
 pub const REF_PLAIN: u8 = 0;
 pub const REF_CALL: u8 = 1;
@@ -43,6 +43,8 @@ const SCOPE_WORDS: [&str; 6] = [
     "lifetime",
 ];
 const CALL_WORDS: [&str; 3] = ["call", "invocation", "send"];
+/// `CALL_WORDS` を含むが呼び出しでない、Kotlin の基底クラスと注釈（`A(x)`）と関数参照（`::f`）。
+const NOT_CALLS: [&str; 2] = ["constructor_invocation", "callable_reference"];
 const INHERIT_WORDS: [&str; 10] = [
     "superclass",
     "extends",
@@ -56,9 +58,9 @@ const INHERIT_WORDS: [&str; 10] = [
     "interfaces",
 ];
 
-/// UTF-8 でない入力と Markdown は空を返す。
+/// UTF-8 でない入力、文法に渡せない入力、Markdown は空を返す。
 pub fn extract_refs(lang: Lang, src: &[u8], defs: &[Def]) -> Vec<Ref> {
-    if std::str::from_utf8(src).is_err() {
+    if std::str::from_utf8(src).is_err() || !parses_safely(lang, src) {
         return Vec::new();
     }
     scan(lang, src, defs).unwrap_or_default()
@@ -89,22 +91,12 @@ fn scan(lang: Lang, src: &[u8], defs: &[Def]) -> Option<Vec<Ref>> {
             let pos = node.start_position();
             let (line, col) = (pos.row as u32 + 1, cols.at(start));
             if !def_names.contains(&(line, col)) {
-                while next < order.len() && defs[order[next]].body.start <= start {
-                    open.push(order[next]);
-                    next += 1;
-                }
-                while open.last().is_some_and(|&i| defs[i].body.end <= start) {
-                    open.pop();
-                }
+                enclose(defs, &order, &mut next, &mut open, start);
                 let impl_item = (lang == Lang::Rust).then(|| trait_impl_of(node)).flatten();
                 let (kind, container, container_at) = match impl_item {
                     Some(item) => (REF_INHERIT, impl_type_name(item, src), None),
                     None => (
-                        kind_of(
-                            &ancestors,
-                            step(&cursor, &afters, src),
-                            &src[node.end_byte()..],
-                        ),
+                        leaf_kind(&mut cursor, &ancestors, &afters, src),
                         open.last().map(|&i| defs[i].name.clone()),
                         open.last().map(|&i| (defs[i].line, defs[i].col)),
                     ),
@@ -126,22 +118,38 @@ fn scan(lang: Lang, src: &[u8], defs: &[Def]) -> Option<Vec<Ref>> {
             afters.push(named);
             continue;
         }
-        loop {
-            if cursor.goto_next_sibling() {
-                if cursor.node().is_named()
-                    && let Some(n) = afters.last_mut()
-                {
-                    *n -= 1;
-                }
-                break;
-            }
-            if !cursor.goto_parent() {
-                return Some(refs);
-            }
-            ancestors.pop();
-            afters.pop();
+        if !advance(&mut cursor, &mut ancestors, &mut afters) {
+            return Some(refs);
         }
     }
+}
+
+/// `open` を、位置 `start` を囲む定義の入れ子にそろえる。
+fn enclose(defs: &[Def], order: &[usize], next: &mut usize, open: &mut Vec<usize>, start: usize) {
+    while *next < order.len() && defs[order[*next]].body.start <= start {
+        open.push(order[*next]);
+        *next += 1;
+    }
+    while open.last().is_some_and(|&i| defs[i].body.end <= start) {
+        open.pop();
+    }
+}
+
+/// 次の兄弟か、祖先の次の兄弟へ進む。木の終わりなら false。
+fn advance(cursor: &mut TreeCursor, ancestors: &mut Vec<Step>, afters: &mut Vec<usize>) -> bool {
+    while !cursor.goto_next_sibling() {
+        if !cursor.goto_parent() {
+            return false;
+        }
+        ancestors.pop();
+        afters.pop();
+    }
+    if cursor.node().is_named()
+        && let Some(n) = afters.last_mut()
+    {
+        *n -= 1;
+    }
+    true
 }
 
 /// `impl Trait for Type` のトレイト名そのもの（`a::Tr<T>` なら `Tr`）なら、その `impl_item`。
@@ -194,6 +202,41 @@ fn step<'a>(cursor: &TreeCursor<'a>, afters: &[usize], src: &[u8]) -> Step<'a> {
                 .child_by_field_name("left")
                 .is_some_and(|l| &src[l.byte_range()] == b"Self"),
     }
+}
+
+fn leaf_kind(cursor: &mut TreeCursor, ancestors: &[Step], afters: &[usize], src: &[u8]) -> u8 {
+    if let Some(kind) = ancestors.last().and_then(|a| flat_kind(a.kind, cursor)) {
+        return kind;
+    }
+    let rest = &src[cursor.node().end_byte()..];
+    kind_of(ancestors, step(cursor, afters, src), rest)
+}
+
+/// 子を平たく並べる親の中で、後ろの兄弟だけで決まる分類。`user_type`（Kotlin と Swift）の
+/// `Outer<T>.Inner` は最後の名前だけが型で、`infix_expression`（Kotlin）は左辺、関数名、右辺の順に並ぶ。
+fn flat_kind(parent: &str, cursor: &mut TreeCursor) -> Option<u8> {
+    match parent {
+        "user_type" => {
+            (later_siblings(cursor, |n| n.kind() == "type_identifier") > 0).then_some(REF_PLAIN)
+        }
+        "infix_expression" => (later_siblings(cursor, |_| true) == 1).then_some(REF_CALL),
+        _ => None,
+    }
+}
+
+/// いまの節点より後ろの、コメントを除く名前付きの兄弟のうち `pred` に当たる数。2 で打ち切る
+/// （長い `A.B.C…` で名前ごとに全部を数えない）。cursor の複製は木の深さに比例して遅いので、同じ cursor を進めてから戻す。
+fn later_siblings(cursor: &mut TreeCursor, pred: impl Fn(Node) -> bool) -> usize {
+    let (mut steps, mut found) = (0, 0);
+    while found != 2 && cursor.goto_next_sibling() {
+        steps += 1;
+        let n = cursor.node();
+        found += usize::from(n.is_named() && !n.is_extra() && pred(n));
+    }
+    for _ in 0..steps {
+        cursor.goto_previous_sibling();
+    }
+    found
 }
 
 /// `rest` は参照の後ろのソース。マクロの token tree の直下では、呼び出しの形でない名前を
@@ -278,12 +321,14 @@ fn off_the_callee(a: Step, below: Step) -> bool {
 
 /// `below` が添字 `a[i]` の `i` の側か。`index` と `subscript` のフィールドは添字にしか使われない。
 /// Lua の `field` は `a.b` にも使われるので種類で絞る。Ruby と Rust の添字はフィールドを持たず、
-/// Ruby は添字される側だけが `object`、Rust は添字が 2 つ目の最後の子。
+/// Ruby は添字される側だけが `object`、Rust は添字が 2 つ目の最後の子。Kotlin は添字だけを
+/// `indexing_suffix` に包む。
 fn is_index(a: Step, below: Step) -> bool {
     match (a.kind, below.field) {
         (_, Some("index" | "subscript"))
         | ("bracket_index_expression", Some("field"))
-        | ("element_reference", None) => true,
+        | ("element_reference", None)
+        | ("indexing_suffix", _) => true,
         ("index_expression", None) => below.last,
         _ => false,
     }
@@ -297,6 +342,7 @@ fn is_index(a: Step, below: Step) -> bool {
 /// Python の基底クラスは `class_definition` の `superclasses` フィールドの argument_list に入る。
 /// Rust の `trait_bounds` は型引数の境界にも使われるので、トレイトの宣言の `trait C: Base` と
 /// `trait C where Self: Base` の境界だけを継承にする。
+/// Kotlin の委譲 `I by x` では型だけを継承にする。
 /// 括弧は文脈を変えないので段数に数えない。
 fn classify(ancestors: &[Step], leaf: Step) -> u8 {
     let mut below = leaf;
@@ -316,21 +362,8 @@ fn classify(ancestors: &[Step], leaf: Step) -> u8 {
             break;
         }
         depth += 1;
-        if a.field == Some("superclasses") {
-            return REF_INHERIT;
-        }
-        if a.kind.contains("argument") {
-            return REF_PLAIN;
-        }
-        if off_the_callee(*a, below) {
-            return REF_PLAIN;
-        }
-        if CALL_WORDS.iter().any(|w| a.kind.contains(w)) {
-            return if below.field == Some("object") {
-                REF_PLAIN
-            } else {
-                REF_CALL
-            };
+        if let Some(kind) = step_kind(*a, below) {
+            return kind;
         }
         fn_signature |= a.kind == "function_type" && below.field != Some("trait");
         let supertrait =
@@ -344,6 +377,23 @@ fn classify(ancestors: &[Step], leaf: Step) -> u8 {
         below = *a;
     }
     REF_PLAIN
+}
+
+/// 祖先 `a` とその子 `below` だけで決まる分類。決まらなければ None で、外側の祖先を見る。
+fn step_kind(a: Step, below: Step) -> Option<u8> {
+    if a.field == Some("superclasses") {
+        return Some(REF_INHERIT);
+    }
+    let delegate = a.kind == "explicit_delegation" && below.kind != "user_type";
+    if delegate || a.kind.contains("argument") || off_the_callee(a, below) {
+        return Some(REF_PLAIN);
+    }
+    let call = !NOT_CALLS.contains(&a.kind) && CALL_WORDS.iter().any(|w| a.kind.contains(w));
+    call.then_some(if below.field == Some("object") {
+        REF_PLAIN
+    } else {
+        REF_CALL
+    })
 }
 
 /// `trait_bounds` の祖先の並びが、トレイトの宣言の境界か、その where 節の `Self` の境界か。
