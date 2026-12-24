@@ -911,6 +911,8 @@ fn kotlin_extensions_get_the_receiver_type() {
         ("fun @Ann(1) String.f() {}\n", Some("String")),
         ("fun (String).f() {}\n", Some("String")),
         ("fun ((String?)).f() {}\n", Some("String")),
+        ("fun @Ann /* n */ String.f() {}\n", Some("String")),
+        ("fun (/* n */ String).f() {}\n", Some("String")),
         ("fun f(): Foo = x\n", None),
         ("fun (() -> Unit).f() {}\n", None),
         ("class Dsl {\n    fun String.f() {}\n}\n", Some("String")),

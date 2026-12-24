@@ -191,14 +191,14 @@ fn ruby_owner(body: Node<'_>, name: Node<'_>, src: &[u8]) -> Option<String> {
 /// `fun A.B<T>.f()` の `B`。関数型のレシーバは名前を持たないので None。
 fn kotlin_receiver(decl: Node<'_>, src: &[u8]) -> Option<String> {
     let mut ty = decl.child_by_field_name("receiver")?;
-    // 注釈、`?`、括弧を外す
+    // 注釈、コメント、`?`、括弧を外す
     while matches!(
         ty.kind(),
         "receiver_type" | "nullable_type" | "parenthesized_type"
     ) {
         ty = ty
             .named_children(&mut ty.walk())
-            .find(|c| c.kind() != "type_modifiers")?;
+            .find(|c| c.kind() != "type_modifiers" && !c.is_extra())?;
     }
     let name = ty
         .named_children(&mut ty.walk())

@@ -91,22 +91,12 @@ fn scan(lang: Lang, src: &[u8], defs: &[Def]) -> Option<Vec<Ref>> {
             let pos = node.start_position();
             let (line, col) = (pos.row as u32 + 1, cols.at(start));
             if !def_names.contains(&(line, col)) {
-                while next < order.len() && defs[order[next]].body.start <= start {
-                    open.push(order[next]);
-                    next += 1;
-                }
-                while open.last().is_some_and(|&i| defs[i].body.end <= start) {
-                    open.pop();
-                }
+                enclose(defs, &order, &mut next, &mut open, start);
                 let impl_item = (lang == Lang::Rust).then(|| trait_impl_of(node)).flatten();
                 let (kind, container, container_at) = match impl_item {
                     Some(item) => (REF_INHERIT, impl_type_name(item, src), None),
                     None => (
-                        kind_of(
-                            &ancestors,
-                            step(&cursor, &afters, src),
-                            &src[node.end_byte()..],
-                        ),
+                        leaf_kind(&mut cursor, &ancestors, &afters, src),
                         open.last().map(|&i| defs[i].name.clone()),
                         open.last().map(|&i| (defs[i].line, defs[i].col)),
                     ),
@@ -128,22 +118,38 @@ fn scan(lang: Lang, src: &[u8], defs: &[Def]) -> Option<Vec<Ref>> {
             afters.push(named);
             continue;
         }
-        loop {
-            if cursor.goto_next_sibling() {
-                if cursor.node().is_named()
-                    && let Some(n) = afters.last_mut()
-                {
-                    *n -= 1;
-                }
-                break;
-            }
-            if !cursor.goto_parent() {
-                return Some(refs);
-            }
-            ancestors.pop();
-            afters.pop();
+        if !advance(&mut cursor, &mut ancestors, &mut afters) {
+            return Some(refs);
         }
     }
+}
+
+/// `open` を、位置 `start` を囲む定義の入れ子にそろえる。
+fn enclose(defs: &[Def], order: &[usize], next: &mut usize, open: &mut Vec<usize>, start: usize) {
+    while *next < order.len() && defs[order[*next]].body.start <= start {
+        open.push(order[*next]);
+        *next += 1;
+    }
+    while open.last().is_some_and(|&i| defs[i].body.end <= start) {
+        open.pop();
+    }
+}
+
+/// 次の兄弟か、祖先の次の兄弟へ進む。木の終わりなら false。
+fn advance(cursor: &mut TreeCursor, ancestors: &mut Vec<Step>, afters: &mut Vec<usize>) -> bool {
+    while !cursor.goto_next_sibling() {
+        if !cursor.goto_parent() {
+            return false;
+        }
+        ancestors.pop();
+        afters.pop();
+    }
+    if cursor.node().is_named()
+        && let Some(n) = afters.last_mut()
+    {
+        *n -= 1;
+    }
+    true
 }
 
 /// `impl Trait for Type` のトレイト名そのもの（`a::Tr<T>` なら `Tr`）なら、その `impl_item`。
@@ -191,7 +197,6 @@ fn step<'a>(cursor: &TreeCursor<'a>, afters: &[usize], src: &[u8]) -> Step<'a> {
         kind,
         field: cursor.field_name(),
         last: afters.last() == Some(&0),
-        before_last: afters.last() == Some(&1),
         self_bound: kind == "where_predicate"
             && node
                 .child_by_field_name("left")
@@ -199,17 +204,46 @@ fn step<'a>(cursor: &TreeCursor<'a>, afters: &[usize], src: &[u8]) -> Step<'a> {
     }
 }
 
+fn leaf_kind(cursor: &mut TreeCursor, ancestors: &[Step], afters: &[usize], src: &[u8]) -> u8 {
+    if let Some(kind) = ancestors.last().and_then(|a| flat_kind(a.kind, cursor)) {
+        return kind;
+    }
+    let rest = &src[cursor.node().end_byte()..];
+    kind_of(ancestors, step(cursor, afters, src), rest)
+}
+
+/// 子を平たく並べる親の中で、後ろの兄弟だけで決まる分類。`user_type`（Kotlin と Swift）の
+/// `Outer<T>.Inner` は最後の名前だけが型で、`infix_expression`（Kotlin）は左辺、関数名、右辺の順に並ぶ。
+fn flat_kind(parent: &str, cursor: &mut TreeCursor) -> Option<u8> {
+    match parent {
+        "user_type" => {
+            (later_siblings(cursor, |n| n.kind() == "type_identifier") > 0).then_some(REF_PLAIN)
+        }
+        "infix_expression" => (later_siblings(cursor, |_| true) == 1).then_some(REF_CALL),
+        _ => None,
+    }
+}
+
+/// いまの節点より後ろの、コメントを除く名前付きの兄弟のうち `pred` に当たる数。2 で打ち切る
+/// （長い `A.B.C…` で名前ごとに全部を数えない）。cursor の複製は木の深さに比例して遅いので、同じ cursor を進めてから戻す。
+fn later_siblings(cursor: &mut TreeCursor, pred: impl Fn(Node) -> bool) -> usize {
+    let (mut steps, mut found) = (0, 0);
+    while found != 2 && cursor.goto_next_sibling() {
+        steps += 1;
+        let n = cursor.node();
+        found += usize::from(n.is_named() && !n.is_extra() && pred(n));
+    }
+    for _ in 0..steps {
+        cursor.goto_previous_sibling();
+    }
+    found
+}
+
 /// `rest` は参照の後ろのソース。マクロの token tree の直下では、呼び出しの形でない名前を
 /// 外側の文脈によらず plain にする。呼び出しの形なら外側の文脈で分類する。
-/// Kotlin と Swift の `user_type` は `Outer.Inner` の名前を平たく並べるので、後ろに `.` が続く名前も
-/// plain にする。
 fn kind_of(ancestors: &[Step], leaf: Step, rest: &[u8]) -> u8 {
-    let plain = match ancestors.last().map(|a| a.kind) {
-        Some("token_tree") => !call_follows(rest),
-        Some("user_type") => rest.trim_ascii_start().starts_with(b"."),
-        _ => false,
-    };
-    if plain {
+    let in_macro = ancestors.last().is_some_and(|a| a.kind == "token_tree");
+    if in_macro && !call_follows(rest) {
         REF_PLAIN
     } else {
         classify(ancestors, leaf)
@@ -253,15 +287,13 @@ fn is_reference_kind(kind: &str) -> bool {
     kind.ends_with("identifier") || kind == "constant"
 }
 
-/// 木の一つの節点。`field` は親の中のフィールド名、`last` は親の最後の名前付きの子かどうか、
-/// `before_last` は最後から2つ目かどうか。
+/// 木の一つの節点。`field` は親の中のフィールド名、`last` は親の最後の名前付きの子かどうか。
 /// `self_bound` は左辺が `Self` の where 述語かどうか。
 #[derive(Clone, Copy)]
 struct Step<'a> {
     kind: &'a str,
     field: Option<&'a str>,
     last: bool,
-    before_last: bool,
     self_bound: bool,
 }
 
@@ -310,7 +342,7 @@ fn is_index(a: Step, below: Step) -> bool {
 /// Python の基底クラスは `class_definition` の `superclasses` フィールドの argument_list に入る。
 /// Rust の `trait_bounds` は型引数の境界にも使われるので、トレイトの宣言の `trait C: Base` と
 /// `trait C where Self: Base` の境界だけを継承にする。
-/// Kotlin の `infix_expression` は左辺、関数名、右辺の順に並ぶ。委譲 `I by x` では型だけを継承にする。
+/// Kotlin の委譲 `I by x` では型だけを継承にする。
 /// 括弧は文脈を変えないので段数に数えない。
 fn classify(ancestors: &[Step], leaf: Step) -> u8 {
     let mut below = leaf;
@@ -355,9 +387,6 @@ fn step_kind(a: Step, below: Step) -> Option<u8> {
     let delegate = a.kind == "explicit_delegation" && below.kind != "user_type";
     if delegate || a.kind.contains("argument") || off_the_callee(a, below) {
         return Some(REF_PLAIN);
-    }
-    if a.kind == "infix_expression" && below.before_last {
-        return Some(REF_CALL);
     }
     let call = !NOT_CALLS.contains(&a.kind) && CALL_WORDS.iter().any(|w| a.kind.contains(w));
     call.then_some(if below.field == Some("object") {

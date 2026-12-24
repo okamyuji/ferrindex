@@ -128,13 +128,16 @@ fn ambiguity_note(ctx: &Ctx, view: &View, term: &str, err: &mut impl Write) -> R
     let section = kind_id("section");
     let mut defs = resolve_exact(view, &name).map_err(|c| corrupt(c, ctx))?;
     defs.retain(|d| d.kind != section);
-    let how = precise_hint(ctx, &defs);
     if name != term {
+        // --precise が問うのは修飾した名前の定義
+        let own = resolve_exact(view, term).map_err(|c| corrupt(c, ctx))?;
+        let how = precise_hint(ctx, &own);
         writeln!(
             err,
             "ferrindex: 名前一致では {term} の修飾を使わず、{name} の呼び出しをすべて出します。{how}"
         )?;
     } else if defs.len() > 1 {
+        let how = precise_hint(ctx, &defs);
         writeln!(
             err,
             "ferrindex: {name} の定義が{}件あります。名前一致なので、どの定義への呼び出しかを区別しません。{how}",
@@ -159,9 +162,12 @@ fn precise_hint(ctx: &Ctx, defs: &[Found]) -> &'static str {
 
 /// 定義がどれも言語サーバーの無い言語にあれば、その最初の言語。
 fn serverless(defs: &[Found]) -> Option<Lang> {
-    let bare = |d: &Found| lang_at(d).filter(|&l| !lsp::has_server(l));
-    let first = bare(defs.first()?);
-    first.filter(|_| defs.iter().all(|d| bare(d).is_some()))
+    let first = lang_at(defs.first()?);
+    first.filter(|_| defs.iter().all(is_serverless))
+}
+
+fn is_serverless(d: &Found) -> bool {
+    lang_at(d).is_some_and(|l| !lsp::has_server(l))
 }
 
 fn lang_at(d: &Found) -> Option<Lang> {
@@ -290,7 +296,8 @@ fn asked_defs(
     }
     if name != term {
         let mut more = resolve_exact(view, name).map_err(|c| corrupt(c, ctx))?;
-        more.retain(|d| d.kind != section && !asked.contains(d));
+        // サーバーの無い言語の定義には問えない。その言語からの呼び出しは、後の網羅の確認で漏れになる
+        more.retain(|d| d.kind != section && !asked.contains(d) && !is_serverless(d));
         asked.extend(more);
     }
     if asked.len() > PRECISE_MAX_DEFS {

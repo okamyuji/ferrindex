@@ -777,10 +777,49 @@ fn qualified_supertypes_inherit_only_the_last_name() {
     for (lang, src) in [
         (Lang::Kotlin, "class C : Outer.Inner()\n"),
         (Lang::Kotlin, "class C : Outer . Inner<T>\n"),
+        (Lang::Kotlin, "class C : Outer<T>.Inner()\n"),
+        (Lang::Kotlin, "class C : Outer /* n */ .Inner()\n"),
+        (Lang::Kotlin, "class C : Outer.Inner /* n */ ()\n"),
         (Lang::Swift, "class C: Outer.Inner {}\n"),
     ] {
         let found = kinds(lang, src);
         assert_eq!(kind_of(&found, "Outer"), REF_PLAIN, "{lang:?} {src}");
         assert_eq!(kind_of(&found, "Inner"), REF_INHERIT, "{lang:?} {src}");
     }
+}
+
+#[test]
+fn comments_do_not_hide_the_kotlin_infix_function() {
+    for src in [
+        "fun g() {\n    left to /* n */ right\n}\n",
+        "fun g() {\n    left /* n */ to right\n}\n",
+        "fun g() {\n    left to right // n\n}\n",
+    ] {
+        let found = kinds(Lang::Kotlin, src);
+        assert_eq!(kind_of(&found, "left"), REF_PLAIN, "{src}");
+        assert_eq!(kind_of(&found, "to"), REF_CALL, "{src}");
+        assert_eq!(kind_of(&found, "right"), REF_PLAIN, "{src}");
+    }
+}
+
+#[test]
+fn swift_custom_operator_operands_are_not_calls() {
+    let found = kinds(Lang::Swift, "func g() { left <> right }\n");
+    assert_eq!(kind_of(&found, "left"), REF_PLAIN);
+    assert_eq!(kind_of(&found, "right"), REF_PLAIN);
+}
+
+/// 名前ごとに木の深さや兄弟の数だけ費やすと、この大きさで数分かかる。
+#[test]
+fn long_and_deep_kotlin_types_take_linear_time() {
+    let n = 40_000;
+    let deep = format!("class C : {}A{}\n", "A<".repeat(n), ">".repeat(n));
+    let flat = format!("class C : {}Last\n", "A.".repeat(n));
+    let started = std::time::Instant::now();
+    assert_eq!(refs_of(Lang::Kotlin, deep.as_bytes()).len(), n + 1);
+    let found = refs_of(Lang::Kotlin, flat.as_bytes());
+    assert_eq!(found.len(), n + 1);
+    assert!(found[..n].iter().all(|r| r.kind == REF_PLAIN));
+    assert_eq!(found[n].kind, REF_INHERIT);
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }
