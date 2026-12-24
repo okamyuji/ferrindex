@@ -815,3 +815,115 @@ fn swift_extension_owner_is_found_only_within_the_climb_cap() {
     assert_eq!(container_of(Lang::Swift, &nested(1), "f"), Some("K".into()));
     assert_eq!(container_of(Lang::Swift, &nested(40), "f"), None);
 }
+
+#[test]
+fn kotlin_defs_and_bodies() {
+    let r = rows("kotlin/Sample.kt");
+    let names: Vec<&str> = r.iter().map(|r| r.0.as_str()).collect();
+    // 本体の中の `local` と、val も var も付かない引数 `seed` は定義にしない
+    assert_eq!(
+        names,
+        [
+            "Order", "id", "note", "total", "add", "inner", "empty", "Runner", "go", "Task", "run",
+            "Mode", "code", "ON", "OFF", "flip", "Registry", "LIMIT", "Orders", "top", "main",
+        ]
+    );
+    for (name, kind, line, container, body) in [
+        ("id", "property", 4, Some("Order"), "val id: Int"),
+        (
+            "total",
+            "property",
+            5,
+            Some("Order"),
+            "val total = seed * 2",
+        ),
+        ("inner", "function", 9, Some("Order"), "fun inner() = local"),
+        (
+            "empty",
+            "method",
+            14,
+            Some("Order"),
+            "fun empty() = Order(0, seed = 0)",
+        ),
+        (
+            "Runner",
+            "interface",
+            18,
+            None,
+            "interface Runner {\n    fun go()\n}",
+        ),
+        ("go", "method", 19, Some("Runner"), "fun go()"),
+        (
+            "Task",
+            "interface",
+            22,
+            None,
+            "fun interface Task {\n    fun run()\n}",
+        ),
+        ("ON", "constant", 27, Some("Mode"), "ON(1)"),
+        (
+            "flip",
+            "method",
+            30,
+            Some("Mode"),
+            "fun flip() = if (this == ON) OFF else ON",
+        ),
+        (
+            "Registry",
+            "class",
+            33,
+            None,
+            "object Registry {\n    const val LIMIT = 10\n}",
+        ),
+        (
+            "LIMIT",
+            "property",
+            34,
+            Some("Registry"),
+            "const val LIMIT = 10",
+        ),
+        ("Orders", "type", 37, None, "typealias Orders = List<Order>"),
+        ("top", "property", 39, None, "val top = 1"),
+        (
+            "main",
+            "function",
+            42,
+            None,
+            "@Deprecated(\"x\")\nfun main() {\n    println(top)\n}",
+        ),
+    ] {
+        check(row(&r, name), kind, line, container, body);
+    }
+    assert_eq!(row(&r, "Order").1, kind_id("class"));
+    assert_eq!(row(&r, "add").1, kind_id("method"));
+    assert_eq!(row(&r, "Mode").1, kind_id("class"));
+}
+
+#[test]
+fn kotlin_extensions_get_the_receiver_type() {
+    let c = |src: &str| container_of(Lang::Kotlin, src, "f");
+    for (src, want) in [
+        ("fun String.f() {}\n", Some("String")),
+        ("fun <T> List<T>.f() {}\n", Some("List")),
+        ("fun Outer.Inner.f() {}\n", Some("Inner")),
+        ("val String?.f: Int get() = 1\n", Some("String")),
+        ("fun f(): Foo = x\n", None),
+        ("fun (() -> Unit).f() {}\n", None),
+        ("class Dsl {\n    fun String.f() {}\n}\n", Some("String")),
+    ] {
+        assert_eq!(c(src).as_deref(), want, "{src}");
+    }
+}
+
+#[test]
+fn kotlin_named_companion_is_a_class_and_holds_its_members() {
+    let src = "class C {\n    companion object Factory {\n        fun make() = 1\n    }\n}\n";
+    assert_eq!(
+        container_of(Lang::Kotlin, src, "make").as_deref(),
+        Some("Factory")
+    );
+    assert_eq!(
+        container_of(Lang::Kotlin, src, "Factory").as_deref(),
+        Some("C")
+    );
+}

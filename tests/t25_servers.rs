@@ -98,3 +98,15 @@ fn java_and_dotnet_prerequisites_follow_the_environment() {
         .collect();
     assert_eq!(prereq, ["ok", "ok"], "{}", o.out);
 }
+
+#[test]
+fn servers_leaves_out_languages_without_a_server() {
+    let r = Repo::new();
+    r.write("a.kt", "class A\n");
+    assert_eq!(servers(&r).code, 1);
+    r.write("a.rs", "fn a() {}\n");
+    let o = servers(&r);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(o.lines().len(), 2, "{}", o.out);
+    assert!(o.lines()[1].starts_with("rust\t"), "{}", o.out);
+}

@@ -43,6 +43,8 @@ const SCOPE_WORDS: [&str; 6] = [
     "lifetime",
 ];
 const CALL_WORDS: [&str; 3] = ["call", "invocation", "send"];
+/// `CALL_WORDS` を含むが呼び出しでない、Kotlin の基底クラスと注釈（`A(x)`）と関数参照（`::f`）。
+const NOT_CALLS: [&str; 2] = ["constructor_invocation", "callable_reference"];
 const INHERIT_WORDS: [&str; 10] = [
     "superclass",
     "extends",
@@ -189,6 +191,7 @@ fn step<'a>(cursor: &TreeCursor<'a>, afters: &[usize], src: &[u8]) -> Step<'a> {
         kind,
         field: cursor.field_name(),
         last: afters.last() == Some(&0),
+        before_last: afters.last() == Some(&1),
         self_bound: kind == "where_predicate"
             && node
                 .child_by_field_name("left")
@@ -198,9 +201,15 @@ fn step<'a>(cursor: &TreeCursor<'a>, afters: &[usize], src: &[u8]) -> Step<'a> {
 
 /// `rest` は参照の後ろのソース。マクロの token tree の直下では、呼び出しの形でない名前を
 /// 外側の文脈によらず plain にする。呼び出しの形なら外側の文脈で分類する。
+/// Kotlin と Swift の `user_type` は `Outer.Inner` の名前を平たく並べるので、後ろに `.` が続く名前も
+/// plain にする。
 fn kind_of(ancestors: &[Step], leaf: Step, rest: &[u8]) -> u8 {
-    let in_macro = ancestors.last().is_some_and(|a| a.kind == "token_tree");
-    if in_macro && !call_follows(rest) {
+    let plain = match ancestors.last().map(|a| a.kind) {
+        Some("token_tree") => !call_follows(rest),
+        Some("user_type") => rest.trim_ascii_start().starts_with(b"."),
+        _ => false,
+    };
+    if plain {
         REF_PLAIN
     } else {
         classify(ancestors, leaf)
@@ -244,13 +253,15 @@ fn is_reference_kind(kind: &str) -> bool {
     kind.ends_with("identifier") || kind == "constant"
 }
 
-/// 木の一つの節点。`field` は親の中のフィールド名、`last` は親の最後の名前付きの子かどうか。
+/// 木の一つの節点。`field` は親の中のフィールド名、`last` は親の最後の名前付きの子かどうか、
+/// `before_last` は最後から2つ目かどうか。
 /// `self_bound` は左辺が `Self` の where 述語かどうか。
 #[derive(Clone, Copy)]
 struct Step<'a> {
     kind: &'a str,
     field: Option<&'a str>,
     last: bool,
+    before_last: bool,
     self_bound: bool,
 }
 
@@ -278,12 +289,14 @@ fn off_the_callee(a: Step, below: Step) -> bool {
 
 /// `below` が添字 `a[i]` の `i` の側か。`index` と `subscript` のフィールドは添字にしか使われない。
 /// Lua の `field` は `a.b` にも使われるので種類で絞る。Ruby と Rust の添字はフィールドを持たず、
-/// Ruby は添字される側だけが `object`、Rust は添字が 2 つ目の最後の子。
+/// Ruby は添字される側だけが `object`、Rust は添字が 2 つ目の最後の子。Kotlin は添字だけを
+/// `indexing_suffix` に包む。
 fn is_index(a: Step, below: Step) -> bool {
     match (a.kind, below.field) {
         (_, Some("index" | "subscript"))
         | ("bracket_index_expression", Some("field"))
-        | ("element_reference", None) => true,
+        | ("element_reference", None)
+        | ("indexing_suffix", _) => true,
         ("index_expression", None) => below.last,
         _ => false,
     }
@@ -297,6 +310,7 @@ fn is_index(a: Step, below: Step) -> bool {
 /// Python の基底クラスは `class_definition` の `superclasses` フィールドの argument_list に入る。
 /// Rust の `trait_bounds` は型引数の境界にも使われるので、トレイトの宣言の `trait C: Base` と
 /// `trait C where Self: Base` の境界だけを継承にする。
+/// Kotlin の `infix_expression` は左辺、関数名、右辺の順に並ぶ。委譲 `I by x` では型だけを継承にする。
 /// 括弧は文脈を変えないので段数に数えない。
 fn classify(ancestors: &[Step], leaf: Step) -> u8 {
     let mut below = leaf;
@@ -316,21 +330,8 @@ fn classify(ancestors: &[Step], leaf: Step) -> u8 {
             break;
         }
         depth += 1;
-        if a.field == Some("superclasses") {
-            return REF_INHERIT;
-        }
-        if a.kind.contains("argument") {
-            return REF_PLAIN;
-        }
-        if off_the_callee(*a, below) {
-            return REF_PLAIN;
-        }
-        if CALL_WORDS.iter().any(|w| a.kind.contains(w)) {
-            return if below.field == Some("object") {
-                REF_PLAIN
-            } else {
-                REF_CALL
-            };
+        if let Some(kind) = step_kind(*a, below) {
+            return kind;
         }
         fn_signature |= a.kind == "function_type" && below.field != Some("trait");
         let supertrait =
@@ -344,6 +345,26 @@ fn classify(ancestors: &[Step], leaf: Step) -> u8 {
         below = *a;
     }
     REF_PLAIN
+}
+
+/// 祖先 `a` とその子 `below` だけで決まる分類。決まらなければ None で、外側の祖先を見る。
+fn step_kind(a: Step, below: Step) -> Option<u8> {
+    if a.field == Some("superclasses") {
+        return Some(REF_INHERIT);
+    }
+    let delegate = a.kind == "explicit_delegation" && below.kind != "user_type";
+    if delegate || a.kind.contains("argument") || off_the_callee(a, below) {
+        return Some(REF_PLAIN);
+    }
+    if a.kind == "infix_expression" && below.before_last {
+        return Some(REF_CALL);
+    }
+    let call = !NOT_CALLS.contains(&a.kind) && CALL_WORDS.iter().any(|w| a.kind.contains(w));
+    call.then_some(if below.field == Some("object") {
+        REF_PLAIN
+    } else {
+        REF_CALL
+    })
 }
 
 /// `trait_bounds` の祖先の並びが、トレイトの宣言の境界か、その where 節の `Self` の境界か。

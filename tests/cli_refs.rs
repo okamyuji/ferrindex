@@ -1232,3 +1232,49 @@ fn types_of_precise_answers_take_linear_time() {
     // 線形なら 4 倍、二乗なら 16 倍。揺れを見込んで 8 倍で切る
     assert!(large < small * 8, "{small:?} -> {large:?}");
 }
+
+fn two_kotlin_defs() -> Repo {
+    let r = Repo::new();
+    r.write(
+        "a.kt",
+        "class A {\n    fun bar() {}\n}\n\nclass B {\n    fun bar() {}\n}\n",
+    );
+    r.write("use.kt", "fun user(a: A) {\n    a.bar()\n}\n");
+    r
+}
+
+/// Kotlin は言語サーバーに対応しないので、絞れない `--precise` を勧めない。
+#[test]
+fn kotlin_ambiguity_notes_do_not_suggest_precise() {
+    let r = two_kotlin_defs();
+    let o = r.run(&["callers", "bar"]);
+    assert_eq!(o.lines(), ["use.kt:2:7 call in user\ta.bar()"]);
+    assert_eq!(o.err, format!("{AMBIGUOUS_NOTE}\n"));
+    let o = r.run(&["callers", "A.bar"]);
+    assert_eq!(
+        o.err,
+        "ferrindex: 名前一致では A.bar の修飾を使わず、bar の呼び出しをすべて出します。\n"
+    );
+}
+
+#[test]
+fn ambiguity_across_kotlin_and_another_language_still_suggests_precise() {
+    let r = two_kotlin_defs();
+    r.write("lib.rs", common::SAMPLE);
+    assert!(r.run(&["callers", "bar"]).err.contains(UNTRUSTED_HOW));
+}
+
+#[test]
+fn kotlin_precise_says_why_and_falls_back_to_name_matches() {
+    let r = two_kotlin_defs();
+    r.trust();
+    let o = r.run(&["callers", "bar", "--precise"]);
+    assert_eq!(o.code, 0);
+    assert_eq!(o.lines(), ["use.kt:2:7 call in user\ta.bar()"]);
+    assert_eq!(
+        o.err.lines().next(),
+        Some(
+            "ferrindex: --precise: Kotlin: 言語サーバーに対応していない言語です。名前一致の結果です（未確定）"
+        )
+    );
+}

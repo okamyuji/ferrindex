@@ -269,7 +269,7 @@ fn jdk_below_25_is_skipped() {
 fn markdown_is_unsupported() {
     assert!(matches!(
         server_for(Lang::Markdown),
-        Err(LspError::Unsupported(_))
+        Err(LspError::Unsupported)
     ));
     let (_d, root) = repo();
     let got = query(
@@ -281,7 +281,7 @@ fn markdown_is_unsupported() {
         Method::References,
         soon(),
     );
-    assert!(matches!(got, Err(LspError::Unsupported(_))));
+    assert!(matches!(got, Err(LspError::Unsupported)));
 }
 
 #[test]

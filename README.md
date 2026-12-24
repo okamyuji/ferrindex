@@ -233,6 +233,8 @@ ferrindexはサーバーをPATHと`~/.dotnet/tools`から探します。
 | Lua | lua-language-server | `callers`は常に名前の一致に戻ります。 |
 | Dart | dart language-server | |
 
+Kotlinは言語サーバーに対応していないので、`--precise`を付けても名前の一致に戻ります。
+
 `ferrindex servers`はインデックスにある言語ごとのインストール状況をタブ区切りで出します。
 1行目は見出しで、2行目から言語が1行ずつ続きます。
 
@@ -246,7 +248,7 @@ ferrindexはサーバーをPATHと`~/.dotnet/tools`から探します。
 | `install` | macOSでサーバーをインストールするコマンド |
 
 Markdownにはサーバーが無いので出力されません。
-コードのファイルが無ければ見出しだけを出し、終了コード1で終わります。
+言語サーバーのある言語のファイルが無ければ見出しだけを出し、終了コード1で終わります。
 インデックスが使えないときは終了コード3です。
 
 ```text
@@ -288,7 +290,7 @@ ferrindexは検索のたびに全ファイルの更新時刻を調べ、変わ�
 
 ## 対応言語
 
-Rust、Python、TypeScript（TSXを含む）、JavaScript、Go、Ruby、Java、C、C++、C#、Swift、Dart、Lua、Markdownに対応しています。
+Rust、Python、TypeScript（TSXを含む）、JavaScript、Go、Ruby、Java、C、C++、C#、Swift、Dart、Lua、Kotlin、Markdownに対応しています。
 
 なお、次の定義は抽出できません。
 

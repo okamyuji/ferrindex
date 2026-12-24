@@ -13,7 +13,7 @@ use crate::store;
 
 pub use client::query_with;
 pub use servers::{
-    ServerSpec, Setup, install_command, pick_java_home, server_for, server_name, setup,
+    ServerSpec, Setup, has_server, install_command, pick_java_home, server_for, server_name, setup,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub enum LspError {
     Timeout,
     /// 答えは来たが、続けて問うた答えが期限まで一致しなかった。
     Unsettled,
-    Unsupported(&'static str),
+    Unsupported,
     Protocol(String),
 }
 
@@ -51,7 +51,7 @@ impl fmt::Display for LspError {
             LspError::StartFailed(why) => write!(f, "起動できませんでした（{why}）"),
             LspError::Timeout => write!(f, "期限内に答えがありませんでした"),
             LspError::Unsettled => write!(f, "答えが期限内に定まりませんでした"),
-            LspError::Unsupported(what) => write!(f, "{what}には言語サーバーがありません"),
+            LspError::Unsupported => write!(f, "言語サーバーに対応していない言語です"),
             LspError::Protocol(why) => write!(f, "応答を読めませんでした（{why}）"),
         }
     }
@@ -168,8 +168,8 @@ mod tests {
             (LspError::Timeout, "期限内に答えがありませんでした"),
             (LspError::Unsettled, "答えが期限内に定まりませんでした"),
             (
-                LspError::Unsupported("Markdown"),
-                "Markdownには言語サーバーがありません",
+                LspError::Unsupported,
+                "言語サーバーに対応していない言語です",
             ),
             (
                 LspError::Protocol("y".into()),

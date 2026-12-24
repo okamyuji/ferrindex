@@ -125,33 +125,41 @@ fn name_match(
 /// 名前一致は呼び先の定義を区別しない。結果をそのまま答えに使われないよう、混ざりうるときに知らせる。
 fn ambiguity_note(ctx: &Ctx, view: &View, term: &str, err: &mut impl Write) -> Res<()> {
     let name = last_segment(term);
-    // 未信頼では --precise もサーバーを起動しない。Claude は trust を実行できないので、利用者の手順を示す。
-    // 一覧が読めなくても名前一致の結果は返す。読めない理由は --precise が示す。
-    let how = if trust::is_trusted(&ctx.root).unwrap_or(false) {
-        "絞るには --precise を使ってください"
-    } else {
-        "絞るには、利用者が端末で `ferrindex trust` を実行してから --precise を使います"
-    };
+    let section = kind_id("section");
+    let mut defs = resolve_exact(view, &name).map_err(|c| corrupt(c, ctx))?;
+    defs.retain(|d| d.kind != section);
+    let how = precise_hint(ctx, &defs);
     if name != term {
         writeln!(
             err,
             "ferrindex: 名前一致では {term} の修飾を使わず、{name} の呼び出しをすべて出します。{how}"
         )?;
-        return Ok(());
-    }
-    let section = kind_id("section");
-    let defs = resolve_exact(view, &name)
-        .map_err(|c| corrupt(c, ctx))?
-        .iter()
-        .filter(|d| d.kind != section)
-        .count();
-    if defs > 1 {
+    } else if defs.len() > 1 {
         writeln!(
             err,
-            "ferrindex: {name} の定義が{defs}件あります。名前一致なので、どの定義への呼び出しかを区別しません。{how}"
+            "ferrindex: {name} の定義が{}件あります。名前一致なので、どの定義への呼び出しかを区別しません。{how}",
+            defs.len()
         )?;
     }
     Ok(())
+}
+
+/// 絞り方の案内。どの定義の言語にもサーバーが無ければ、--precise では絞れないので空。
+/// 未信頼では --precise もサーバーを起動しない。Claude は trust を実行できないので、利用者の手順を示す。
+/// 一覧が読めなくても名前一致の結果は返す。読めない理由は --precise が示す。
+fn precise_hint(ctx: &Ctx, defs: &[Found]) -> &'static str {
+    let bare = |d: &Found| lang_at(d).is_some_and(|l| !lsp::has_server(l));
+    if !defs.is_empty() && defs.iter().all(bare) {
+        ""
+    } else if trust::is_trusted(&ctx.root).unwrap_or(false) {
+        "絞るには --precise を使ってください"
+    } else {
+        "絞るには、利用者が端末で `ferrindex trust` を実行してから --precise を使います"
+    }
+}
+
+fn lang_at(d: &Found) -> Option<Lang> {
+    lang_of(Path::new(OsStr::from_bytes(&d.path)))
 }
 
 const GO_NEEDS_PRECISE: &str =
@@ -159,10 +167,7 @@ const GO_NEEDS_PRECISE: &str =
 
 /// Go は型がインターフェースを暗黙に満たすので、名前では継承の関係が分からない。
 fn only_go(defs: &[Found]) -> bool {
-    !defs.is_empty()
-        && defs
-            .iter()
-            .all(|d| lang_of(Path::new(OsStr::from_bytes(&d.path))) == Some(Lang::Go))
+    !defs.is_empty() && defs.iter().all(|d| lang_at(d) == Some(Lang::Go))
 }
 
 /// `Foo.bar` と `Foo::bar` は `bar` を探す。`resolve` と同じ分け方にする。

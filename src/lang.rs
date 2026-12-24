@@ -19,11 +19,12 @@ pub enum Lang {
     Swift,
     Dart,
     Lua,
+    Kotlin,
     Markdown,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 15] = [
+    pub const ALL: [Lang; 16] = [
         Lang::Rust,
         Lang::Python,
         Lang::TypeScript,
@@ -38,30 +39,36 @@ impl Lang {
         Lang::Swift,
         Lang::Dart,
         Lang::Lua,
+        Lang::Kotlin,
         Lang::Markdown,
     ];
 }
 
+const EXTENSIONS: [(Lang, &[&str]); Lang::ALL.len()] = [
+    (Lang::Rust, &["rs"]),
+    (Lang::Python, &["py", "pyi"]),
+    (Lang::TypeScript, &["ts", "mts", "cts"]),
+    (Lang::Tsx, &["tsx"]),
+    (Lang::JavaScript, &["js", "mjs", "cjs", "jsx"]),
+    (Lang::Go, &["go"]),
+    (Lang::Ruby, &["rb"]),
+    (Lang::Java, &["java"]),
+    (Lang::C, &["c"]),
+    (Lang::Cpp, &["cc", "cpp", "cxx", "hpp", "hh", "hxx", "h"]),
+    (Lang::CSharp, &["cs"]),
+    (Lang::Swift, &["swift"]),
+    (Lang::Dart, &["dart"]),
+    (Lang::Lua, &["lua"]),
+    (Lang::Kotlin, &["kt", "kts"]),
+    (Lang::Markdown, &["md", "markdown"]),
+];
+
 pub fn lang_of(path: &Path) -> Option<Lang> {
-    let lang = match path.extension()?.to_str()? {
-        "rs" => Lang::Rust,
-        "py" | "pyi" => Lang::Python,
-        "ts" | "mts" | "cts" => Lang::TypeScript,
-        "tsx" => Lang::Tsx,
-        "js" | "mjs" | "cjs" | "jsx" => Lang::JavaScript,
-        "go" => Lang::Go,
-        "rb" => Lang::Ruby,
-        "java" => Lang::Java,
-        "c" => Lang::C,
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "h" => Lang::Cpp,
-        "cs" => Lang::CSharp,
-        "swift" => Lang::Swift,
-        "dart" => Lang::Dart,
-        "lua" => Lang::Lua,
-        "md" | "markdown" => Lang::Markdown,
-        _ => return None,
-    };
-    Some(lang)
+    let ext = path.extension()?.to_str()?;
+    EXTENSIONS
+        .iter()
+        .find(|(_, exts)| exts.contains(&ext))
+        .map(|&(lang, _)| lang)
 }
 
 /// 同梱の tags.scm が捕捉しない定義。struct と enum は Rust の tags.scm に合わせて class にする。
@@ -91,9 +98,26 @@ const RUST_EXTRA: &str = "\
 const DART_EXTRA: &str = "\
 (local_function_declaration (function_signature name: (identifier) @name)) @definition.function";
 
+/// crate の queries/tags.scm は interface と class、メソッドと関数を分けず、ローカル変数も捕捉するので、
+/// 全文をここに持つ。同じ名前は先のパターンが勝つので、狭いパターンを先に置く。
+const KOTLIN_TAGS: &str = "\
+(class_declaration \"interface\" (type_identifier) @name) @definition.interface
+(class_declaration (type_identifier) @name) @definition.class
+(object_declaration (type_identifier) @name) @definition.class
+(companion_object (type_identifier) @name) @definition.class
+(type_alias . (type_identifier) @name) @definition.type
+(enum_entry (simple_identifier) @name) @definition.constant
+(class_body (function_declaration (simple_identifier) @name) @definition.method)
+(enum_class_body (function_declaration (simple_identifier) @name) @definition.method)
+(function_declaration (simple_identifier) @name) @definition.function
+(class_parameter (binding_pattern_kind) (simple_identifier) @name) @definition.property
+(source_file (property_declaration (variable_declaration (simple_identifier) @name)) @definition.property)
+(class_body (property_declaration (variable_declaration (simple_identifier) @name)) @definition.property)
+(enum_class_body (property_declaration (variable_declaration (simple_identifier) @name)) @definition.property)";
+
 /// 追加した query の全文。索引の指紋の入力にする。
 pub fn extra_queries() -> String {
-    format!("{CSHARP_EXTRA}\n{GO_EXTRA}\n{JAVA_EXTRA}\n{RUST_EXTRA}\n{DART_EXTRA}")
+    format!("{CSHARP_EXTRA}\n{GO_EXTRA}\n{JAVA_EXTRA}\n{RUST_EXTRA}\n{DART_EXTRA}\n{KOTLIN_TAGS}")
 }
 
 static CONFIGS: [OnceLock<TagsConfiguration>; Lang::ALL.len()] =
@@ -115,10 +139,6 @@ fn build(lang: Lang) -> TagsConfiguration {
             tree_sitter_rust::LANGUAGE.into(),
             format!("{}\n{RUST_EXTRA}", tree_sitter_rust::TAGS_QUERY),
         ),
-        Lang::Python => (
-            tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::TAGS_QUERY.into(),
-        ),
         // TS の tags query は JS の query を継承する前提で書かれている
         Lang::TypeScript => (
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
@@ -128,26 +148,13 @@ fn build(lang: Lang) -> TagsConfiguration {
             tree_sitter_typescript::LANGUAGE_TSX.into(),
             format!("{js}\n{}", tree_sitter_typescript::TAGS_QUERY),
         ),
-        Lang::JavaScript => (tree_sitter_javascript::LANGUAGE.into(), js.into()),
         Lang::Go => (
             tree_sitter_go::LANGUAGE.into(),
             format!("{GO_EXTRA}\n{}", tree_sitter_go::TAGS_QUERY),
         ),
-        Lang::Ruby => (
-            tree_sitter_ruby::LANGUAGE.into(),
-            tree_sitter_ruby::TAGS_QUERY.into(),
-        ),
         Lang::Java => (
             tree_sitter_java::LANGUAGE.into(),
             format!("{}\n{JAVA_EXTRA}", tree_sitter_java::TAGS_QUERY),
-        ),
-        Lang::C => (
-            tree_sitter_c::LANGUAGE.into(),
-            tree_sitter_c::TAGS_QUERY.into(),
-        ),
-        Lang::Cpp => (
-            tree_sitter_cpp::LANGUAGE.into(),
-            tree_sitter_cpp::TAGS_QUERY.into(),
         ),
         // `@module` だけを捕捉するパターンを tree-sitter-tags が InvalidCapture で拒否する
         Lang::CSharp => (
@@ -159,22 +166,50 @@ fn build(lang: Lang) -> TagsConfiguration {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
-        Lang::Swift => (
-            tree_sitter_swift::LANGUAGE.into(),
-            tree_sitter_swift::TAGS_QUERY.into(),
-        ),
         Lang::Dart => (
             tree_sitter_dart::LANGUAGE.into(),
             format!("{}\n{DART_EXTRA}", tree_sitter_dart::TAGS_QUERY),
+        ),
+        _ => bundled(lang),
+    };
+    TagsConfiguration::new(language, &query, "")
+        .unwrap_or_else(|e| panic!("{lang:?} の tags query を読めない: {e}"))
+}
+
+/// 文法と、手を加えずに使う query。
+fn bundled(lang: Lang) -> (Language, String) {
+    match lang {
+        Lang::Python => (
+            tree_sitter_python::LANGUAGE.into(),
+            tree_sitter_python::TAGS_QUERY.into(),
+        ),
+        Lang::JavaScript => (
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_javascript::TAGS_QUERY.into(),
+        ),
+        Lang::Ruby => (
+            tree_sitter_ruby::LANGUAGE.into(),
+            tree_sitter_ruby::TAGS_QUERY.into(),
+        ),
+        Lang::C => (
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::TAGS_QUERY.into(),
+        ),
+        Lang::Cpp => (
+            tree_sitter_cpp::LANGUAGE.into(),
+            tree_sitter_cpp::TAGS_QUERY.into(),
+        ),
+        Lang::Swift => (
+            tree_sitter_swift::LANGUAGE.into(),
+            tree_sitter_swift::TAGS_QUERY.into(),
         ),
         Lang::Lua => (
             tree_sitter_lua::LANGUAGE.into(),
             tree_sitter_lua::TAGS_QUERY.into(),
         ),
-        Lang::Markdown => unreachable!("tags_config は Markdown を弾く"),
-    };
-    TagsConfiguration::new(language, &query, "")
-        .unwrap_or_else(|e| panic!("{lang:?} の tags query を読めない: {e}"))
+        Lang::Kotlin => (tree_sitter_kotlin_sg::LANGUAGE.into(), KOTLIN_TAGS.into()),
+        _ => unreachable!("{lang:?} の query は build が組み立てる"),
+    }
 }
 
 /// 種類名（`definition.` を除いた capture 名）を保存用の固定番号にする。
@@ -237,9 +272,16 @@ mod tests {
     fn extra_queries_feed_the_index_fingerprint() {
         let all = extra_queries();
         assert!(
-            [CSHARP_EXTRA, GO_EXTRA, JAVA_EXTRA, RUST_EXTRA, DART_EXTRA]
-                .iter()
-                .all(|q| all.contains(q))
+            [
+                CSHARP_EXTRA,
+                GO_EXTRA,
+                JAVA_EXTRA,
+                RUST_EXTRA,
+                DART_EXTRA,
+                KOTLIN_TAGS
+            ]
+            .iter()
+            .all(|q| all.contains(q))
         );
     }
 
@@ -249,7 +291,9 @@ mod tests {
         assert_eq!(of("a.h"), Some(Lang::Cpp));
         assert_eq!(of("a.tsx"), Some(Lang::Tsx));
         assert_eq!(of("a.md"), Some(Lang::Markdown));
-        assert_eq!(of("a.kt"), None);
+        assert_eq!(of("a.kt"), Some(Lang::Kotlin));
+        assert_eq!(of("build.gradle.kts"), Some(Lang::Kotlin));
+        assert_eq!(of("a.scala"), None);
         assert_eq!(of("Makefile"), None);
     }
 
