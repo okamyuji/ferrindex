@@ -1,4 +1,5 @@
 pub mod codec;
+mod depth;
 mod describe;
 pub mod extract;
 pub mod fresh;

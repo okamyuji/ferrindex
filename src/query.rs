@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::codec::Corrupt;
+use crate::depth;
 use crate::describe::{description, tokens};
 use crate::extract::extract;
 use crate::fresh::{self, Found, View, is_binary};
@@ -27,12 +28,14 @@ const EXIT_UNUSABLE: u8 = 3;
 const EXIT_IO: u8 = 4;
 
 const DEFAULT_LIMIT: usize = 20;
+/// 1 件が短いので、行ごとに出すコマンドより多く出す。
+const DEPTH_LIMIT: usize = 50;
 const SOURCE_LINE_CHARS: usize = 160;
 const SHOW_LIMIT: usize = 3;
 const MAP_LIMIT: usize = 200;
 const SHOW_MAX_LINES: usize = 200;
 
-const USAGE: &str = "usage: ferrindex update [--rebuild] [--stats] | trust | untrust | servers | find <name> [--limit N] | files <substr> [--limit N] | outline <file> | show <name> [--limit N] | map [<dir>] [--limit N] | refs <name> [--limit N] [--precise] | callers <name> [--limit N] [--precise] | impls <name> [--limit N] [--precise] | supers <name> [--limit N] [--precise]";
+const USAGE: &str = "usage: ferrindex update [--rebuild] [--stats] | trust | untrust | servers | find <name> [--limit N] | files <substr> [--limit N] | outline <file> | show <name> [--limit N] | map [<dir>] [--limit N] | refs <name> [--limit N] [--precise] | callers <name> [--limit N] [--precise | --depth N] | impls <name> [--limit N] [--precise] | supers <name> [--limit N] [--precise]";
 
 pub(crate) struct Fail {
     code: u8,
@@ -105,6 +108,7 @@ struct Cli {
     cmd: Cmd,
     limit: Option<usize>,
     precise: bool,
+    depth: Option<usize>,
 }
 
 fn term(arg: &OsStr) -> Res<String> {
@@ -123,6 +127,7 @@ struct Flags {
     rebuild: bool,
     stats: bool,
     precise: bool,
+    depth: Option<usize>,
 }
 
 /// フラグを取り除いた位置引数を返す。
@@ -132,7 +137,8 @@ fn split_flags(rest: &[OsString]) -> Res<(Flags, Vec<&OsString>)> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.to_str() {
-            Some("--limit") => flags.limit = Some(limit_value(it.next())?),
+            Some("--limit") => flags.limit = Some(positive("--limit", it.next())?),
+            Some("--depth") => flags.depth = Some(positive("--depth", it.next())?),
             Some("--rebuild") => flags.rebuild = true,
             Some("--stats") => flags.stats = true,
             Some("--precise") => flags.precise = true,
@@ -145,10 +151,10 @@ fn split_flags(rest: &[OsString]) -> Res<(Flags, Vec<&OsString>)> {
     Ok((flags, pos))
 }
 
-fn limit_value(v: Option<&OsString>) -> Res<usize> {
+fn positive(flag: &str, v: Option<&OsString>) -> Res<usize> {
     v.and_then(|v| v.to_str()?.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .ok_or_else(|| Fail::usage("--limit needs a positive number"))
+        .ok_or_else(|| Fail::usage(format!("{flag} needs a positive number")))
 }
 
 fn command(name: &OsStr, pos: &[&OsString], flags: &Flags) -> Res<Cmd> {
@@ -201,11 +207,26 @@ fn parse(args: &[OsString]) -> Res<Cli> {
             "--precise belongs to refs, callers, impls and supers",
         ));
     }
+    check_depth(&cmd, &flags)?;
     Ok(Cli {
         cmd,
         limit: flags.limit,
         precise: flags.precise,
+        depth: flags.depth,
     })
+}
+
+fn check_depth(cmd: &Cmd, flags: &Flags) -> Res<()> {
+    if flags.depth.is_none() {
+        return Ok(());
+    }
+    if !matches!(cmd, Cmd::Refs(RefKind::Callers, _)) {
+        return Err(Fail::usage("--depth belongs to callers"));
+    }
+    if flags.precise {
+        return Err(Fail::usage("--depth and --precise cannot be combined"));
+    }
+    Ok(())
 }
 
 /// 終了コード: 0 結果あり、1 結果なし、2 使い方の誤り、3 索引が使えない、4 その他の I/O。
@@ -343,80 +364,11 @@ fn execute(cli: &Cli, cwd: &Path, out: &mut impl Write, err: &mut impl Write) ->
             let view = fresh::refresh(&root).map_err(|e| Fail::fresh(e, "rg --files"))?;
             servers(&root, &view, out)
         }
-        Cmd::Update { rebuild, stats } => {
-            let ctx = Ctx::new(cwd, "rg --files".into())?;
-            let view = if *rebuild {
-                fresh::rebuild_all(&ctx.root).map_err(|e| Fail::fresh(e, &ctx.hint))?
-            } else {
-                ctx.view()?
-            };
-            update_report(&view, *stats, out)?;
-            Ok(true)
-        }
-        Cmd::Find(t) => {
-            let ctx = Ctx::new(cwd, grep_hint(t))?;
-            let hits = resolve(&ctx.view()?, t).map_err(|c| corrupt(c, &ctx))?;
-            let shown = limit(DEFAULT_LIMIT);
-            let mut texts: HashMap<&[u8], Option<Vec<u8>>> = HashMap::new();
-            // 表示しない行のためにファイルを読まない
-            let lines: Vec<Vec<u8>> = hits
-                .iter()
-                .take(shown)
-                .map(|f| -> Res<Vec<u8>> {
-                    let mut l = def_line(
-                        &ctx.display(&f.path),
-                        f.line,
-                        f.col,
-                        f.kind,
-                        f.container.as_deref(),
-                        &f.name,
-                    );
-                    if let Some(src) = cached(&mut texts, &f.path, || read_rel(&ctx.root, &f.path))?
-                        .as_deref()
-                        .and_then(|t| source_line(t, f.line))
-                    {
-                        l.push(b'\t');
-                        l.extend(src);
-                    }
-                    Ok(l)
-                })
-                .collect::<Res<_>>()?;
-            emit(out, err, &lines, hits.len())
-        }
-        Cmd::Files(t) => {
-            let ctx = Ctx::new(cwd, "rg --files".into())?;
-            let mut lines: Vec<Vec<u8>> = ctx
-                .view()?
-                .files()
-                .into_iter()
-                .filter(|(p, _)| contains_ignore_ascii_case(p, t.as_bytes()))
-                .map(|(p, _)| ctx.display(&p))
-                .collect();
-            let total = lines.len();
-            lines.truncate(limit(DEFAULT_LIMIT));
-            emit(out, err, &lines, total)
-        }
-        Cmd::Show(t) => {
-            let ctx = Ctx::new(cwd, grep_hint(t))?;
-            let hits = resolve(&ctx.view()?, t).map_err(|c| corrupt(c, &ctx))?;
-            let max = limit(SHOW_LIMIT);
-            for f in hits.iter().take(max) {
-                show_one(&ctx, f, out)?;
-            }
-            more(err, hits.len().saturating_sub(max))?;
-            Ok(!hits.is_empty())
-        }
-        Cmd::Refs(kind, t) => {
-            let ctx = Ctx::new(cwd, grep_hint(t))?;
-            refcmd::run(
-                &ctx,
-                &ctx.view()?,
-                (*kind, t, cli.precise),
-                limit(DEFAULT_LIMIT),
-                out,
-                err,
-            )
-        }
+        Cmd::Update { rebuild, stats } => update(cwd, *rebuild, *stats, out),
+        Cmd::Find(t) => find(cwd, t, limit(DEFAULT_LIMIT), out, err),
+        Cmd::Files(t) => files(cwd, t, limit(DEFAULT_LIMIT), out, err),
+        Cmd::Show(t) => show(cwd, t, limit(SHOW_LIMIT), out, err),
+        Cmd::Refs(kind, t) => references(cli, cwd, (*kind, t), out, err),
         Cmd::Map(dir) => map(
             &Ctx::new(cwd, "rg --files".into())?,
             dir.as_deref(),
@@ -425,6 +377,88 @@ fn execute(cli: &Cli, cwd: &Path, out: &mut impl Write, err: &mut impl Write) ->
             err,
         ),
     }
+}
+
+fn update(cwd: &Path, rebuild: bool, stats: bool, out: &mut impl Write) -> Res {
+    let ctx = Ctx::new(cwd, "rg --files".into())?;
+    let view = if rebuild {
+        fresh::rebuild_all(&ctx.root).map_err(|e| Fail::fresh(e, &ctx.hint))?
+    } else {
+        ctx.view()?
+    };
+    update_report(&view, stats, out)?;
+    Ok(true)
+}
+
+fn find(cwd: &Path, t: &str, limit: usize, out: &mut impl Write, err: &mut impl Write) -> Res {
+    let ctx = Ctx::new(cwd, grep_hint(t))?;
+    let hits = resolve(&ctx.view()?, t).map_err(|c| corrupt(c, &ctx))?;
+    let mut texts: HashMap<&[u8], Option<Vec<u8>>> = HashMap::new();
+    // 表示しない行のためにファイルを読まない
+    let lines: Vec<Vec<u8>> = hits
+        .iter()
+        .take(limit)
+        .map(|f| -> Res<Vec<u8>> {
+            let mut l = def_line(
+                &ctx.display(&f.path),
+                f.line,
+                f.col,
+                f.kind,
+                f.container.as_deref(),
+                &f.name,
+            );
+            if let Some(src) = cached(&mut texts, &f.path, || read_rel(&ctx.root, &f.path))?
+                .as_deref()
+                .and_then(|t| source_line(t, f.line))
+            {
+                l.push(b'\t');
+                l.extend(src);
+            }
+            Ok(l)
+        })
+        .collect::<Res<_>>()?;
+    emit(out, err, &lines, hits.len())
+}
+
+fn files(cwd: &Path, t: &str, limit: usize, out: &mut impl Write, err: &mut impl Write) -> Res {
+    let ctx = Ctx::new(cwd, "rg --files".into())?;
+    let mut lines: Vec<Vec<u8>> = ctx
+        .view()?
+        .files()
+        .into_iter()
+        .filter(|(p, _)| contains_ignore_ascii_case(p, t.as_bytes()))
+        .map(|(p, _)| ctx.display(&p))
+        .collect();
+    let total = lines.len();
+    lines.truncate(limit);
+    emit(out, err, &lines, total)
+}
+
+fn show(cwd: &Path, t: &str, limit: usize, out: &mut impl Write, err: &mut impl Write) -> Res {
+    let ctx = Ctx::new(cwd, grep_hint(t))?;
+    let hits = resolve(&ctx.view()?, t).map_err(|c| corrupt(c, &ctx))?;
+    for f in hits.iter().take(limit) {
+        show_one(&ctx, f, out)?;
+    }
+    more(err, hits.len().saturating_sub(limit))?;
+    Ok(!hits.is_empty())
+}
+
+fn references(
+    cli: &Cli,
+    cwd: &Path,
+    (kind, t): (RefKind, &str),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Res {
+    let ctx = Ctx::new(cwd, grep_hint(t))?;
+    let view = ctx.view()?;
+    if let Some(depth) = cli.depth {
+        let limit = cli.limit.unwrap_or(DEPTH_LIMIT);
+        return depth::run(&ctx, &view, (t, depth), limit, out, err);
+    }
+    let limit = cli.limit.unwrap_or(DEFAULT_LIMIT);
+    refcmd::run(&ctx, &view, (kind, t, cli.precise), limit, out, err)
 }
 
 pub(crate) fn corrupt(_: Corrupt, ctx: &Ctx) -> Fail {
