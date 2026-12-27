@@ -11,3 +11,7 @@ class Circle {
 function top(a: number): number {
   return a + 1;
 }
+
+class Hider {
+  #hidden(): void {}
+}

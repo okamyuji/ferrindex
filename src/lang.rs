@@ -102,6 +102,10 @@ const JAVA_EXTRA: &str = "\
 const RUST_EXTRA: &str = "\
 (trait_item body: (declaration_list (function_signature_item name: (identifier) @name) @definition.method))";
 
+/// JavaScript の tags.scm は `#name` のメソッドを捕捉しない。TypeScript と TSX にも足す。
+const JS_EXTRA: &str = "\
+(method_definition name: (private_property_identifier) @name) @definition.method";
+
 /// Dart の tags.scm は関数内の関数（`local_function_declaration`）を捕捉しない。
 const DART_EXTRA: &str = "\
 (local_function_declaration (function_signature name: (identifier) @name)) @definition.function";
@@ -125,7 +129,9 @@ const KOTLIN_TAGS: &str = "\
 
 /// 追加した query の全文。索引の指紋の入力にする。
 pub fn extra_queries() -> String {
-    format!("{CSHARP_EXTRA}\n{GO_EXTRA}\n{JAVA_EXTRA}\n{RUST_EXTRA}\n{DART_EXTRA}\n{KOTLIN_TAGS}")
+    format!(
+        "{CSHARP_EXTRA}\n{GO_EXTRA}\n{JAVA_EXTRA}\n{RUST_EXTRA}\n{JS_EXTRA}\n{DART_EXTRA}\n{KOTLIN_TAGS}"
+    )
 }
 
 static CONFIGS: [OnceLock<TagsConfiguration>; Lang::ALL.len()] =
@@ -141,7 +147,7 @@ pub fn tags_config(lang: Lang) -> Option<&'static TagsConfiguration> {
 }
 
 fn build(lang: Lang) -> TagsConfiguration {
-    let js = tree_sitter_javascript::TAGS_QUERY;
+    let js = format!("{}\n{JS_EXTRA}", tree_sitter_javascript::TAGS_QUERY);
     let (language, query): (Language, String) = match lang {
         Lang::Rust => (
             tree_sitter_rust::LANGUAGE.into(),
@@ -152,6 +158,7 @@ fn build(lang: Lang) -> TagsConfiguration {
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             format!("{js}\n{}", tree_sitter_typescript::TAGS_QUERY),
         ),
+        Lang::JavaScript => (tree_sitter_javascript::LANGUAGE.into(), js),
         Lang::Tsx => (
             tree_sitter_typescript::LANGUAGE_TSX.into(),
             format!("{js}\n{}", tree_sitter_typescript::TAGS_QUERY),
@@ -190,10 +197,6 @@ fn bundled(lang: Lang) -> (Language, String) {
         Lang::Python => (
             tree_sitter_python::LANGUAGE.into(),
             tree_sitter_python::TAGS_QUERY.into(),
-        ),
-        Lang::JavaScript => (
-            tree_sitter_javascript::LANGUAGE.into(),
-            tree_sitter_javascript::TAGS_QUERY.into(),
         ),
         Lang::Ruby => (
             tree_sitter_ruby::LANGUAGE.into(),

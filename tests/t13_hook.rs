@@ -89,6 +89,8 @@ fn assert_guidance(text: &str) {
         "各行に定義の行が付く",
         "find と Read ではなく `ferrindex show <名前>` を直接",
         "呼び出し元は `ferrindex callers <名前>`",
+        "`--depth N`",
+        "`--depth` とは併用できない",
         "使用箇所は `ferrindex refs <名前>`",
         "その位置を囲む定義が付きます",
         "rg、Grep、Read で確かめ直さないでください",

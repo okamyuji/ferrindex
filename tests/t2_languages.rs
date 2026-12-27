@@ -123,6 +123,13 @@ fn typescript_defs_and_bodies() {
         None,
         "function top(a: number): number {\n  return a + 1;\n}",
     );
+    check(
+        row(&r, "#hidden"),
+        "method",
+        16,
+        Some("Hider"),
+        "#hidden(): void {}",
+    );
 }
 
 #[test]
@@ -160,6 +167,13 @@ fn javascript_defs_and_bodies() {
         2,
         Some("Box"),
         "size() {\n    return 1;\n  }",
+    );
+    check(
+        row(&r, "#hidden"),
+        "method",
+        12,
+        Some("Hider"),
+        "#hidden() {}",
     );
     check(
         row(&r, "top"),

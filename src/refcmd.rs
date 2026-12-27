@@ -62,13 +62,7 @@ pub(crate) fn run(
     err: &mut impl Write,
 ) -> Res {
     if !precise {
-        let mut found_err = Vec::new();
-        let found = name_match(ctx, view, kind, term, limit, out, &mut found_err)?;
-        if found && matches!(kind, RefKind::Callers | RefKind::Refs) {
-            ambiguity_note(ctx, view, term, err)?;
-        }
-        err.write_all(&found_err)?;
-        return Ok(found);
+        return by_name(ctx, view, (kind, term), limit, out, err);
     }
     let why = match precise_lines(ctx, view, kind, term, limit)? {
         Ok((lines, total)) if total > 0 => return emit(out, err, &lines, total),
@@ -92,6 +86,24 @@ pub(crate) fn run(
     )?;
     err.write_all(&found_err)?;
     out.write_all(&found_out)?;
+    Ok(found)
+}
+
+/// 名前一致の結果に、別の定義の参照が混ざりうるときの注意を添える。
+fn by_name(
+    ctx: &Ctx,
+    view: &View,
+    (kind, term): (RefKind, &str),
+    limit: usize,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Res {
+    let mut found_err = Vec::new();
+    let found = name_match(ctx, view, kind, term, limit, out, &mut found_err)?;
+    if found && matches!(kind, RefKind::Callers | RefKind::Refs) {
+        ambiguity_note(ctx, view, term, precise_hint, err)?;
+    }
+    err.write_all(&found_err)?;
     Ok(found)
 }
 
@@ -123,7 +135,14 @@ fn name_match(
 }
 
 /// 名前一致は呼び先の定義を区別しない。結果をそのまま答えに使われないよう、混ざりうるときに知らせる。
-fn ambiguity_note(ctx: &Ctx, view: &View, term: &str, err: &mut impl Write) -> Res<()> {
+/// `hint` は絞り方の案内を返す。
+pub(crate) fn ambiguity_note(
+    ctx: &Ctx,
+    view: &View,
+    term: &str,
+    hint: fn(&Ctx, &[Found]) -> &'static str,
+    err: &mut impl Write,
+) -> Res<()> {
     let name = last_segment(term);
     let section = kind_id("section");
     let mut defs = resolve_exact(view, &name).map_err(|c| corrupt(c, ctx))?;
@@ -131,13 +150,13 @@ fn ambiguity_note(ctx: &Ctx, view: &View, term: &str, err: &mut impl Write) -> R
     if name != term {
         // --precise が問うのは修飾した名前の定義
         let own = resolve_exact(view, term).map_err(|c| corrupt(c, ctx))?;
-        let how = precise_hint(ctx, &own);
+        let how = hint(ctx, &own);
         writeln!(
             err,
             "ferrindex: 名前一致では {term} の修飾を使わず、{name} の呼び出しをすべて出します。{how}"
         )?;
     } else if defs.len() > 1 {
-        let how = precise_hint(ctx, &defs);
+        let how = hint(ctx, &defs);
         writeln!(
             err,
             "ferrindex: {name} の定義が{}件あります。名前一致なので、どの定義への呼び出しかを区別しません。{how}",
@@ -183,7 +202,7 @@ fn only_go(defs: &[Found]) -> bool {
 }
 
 /// `Foo.bar` と `Foo::bar` は `bar` を探す。`resolve` と同じ分け方にする。
-fn last_segment(term: &str) -> String {
+pub(crate) fn last_segment(term: &str) -> String {
     let dotted = term.replace("::", ".");
     match dotted.rsplit_once('.') {
         Some((c, n)) if !c.is_empty() && !n.is_empty() => n.to_string(),
