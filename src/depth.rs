@@ -13,7 +13,7 @@ use std::{
 use crate::fresh::{Found, View};
 use crate::lang::{Lang, kind_id, lang_of};
 use crate::query::{Ctx, Res, cached, corrupt, escape_control, more};
-use crate::refcmd::{ambiguity_note, last_segment};
+use crate::refcmd::{ambiguity_note, last_segment, refs_hint};
 use crate::refs::REF_CALL;
 
 /// 落とした呼び出しのある名前を知らせる数の上限。
@@ -68,7 +68,8 @@ pub(crate) fn run(
         rows: Vec::new(),
         dropped: Vec::new(),
     };
-    walk.start(last_segment(term).into_bytes())?;
+    let name = last_segment(term);
+    walk.start(name.clone().into_bytes())?;
     let mut from = 0;
     for _ in 1..depth {
         let to = walk.rows.len();
@@ -81,6 +82,7 @@ pub(crate) fn run(
         from = to;
     }
     if walk.rows.is_empty() {
+        refs_hint(ctx, view, &name, err)?;
         return Ok(false);
     }
     ambiguity_note(ctx, view, term, |_, _| AMBIGUOUS_START, err)?;

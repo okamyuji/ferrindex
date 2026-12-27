@@ -79,6 +79,50 @@ fn no_references_exits_1() {
     assert_eq!(r.run(&["supers", "A"]).code, 1);
 }
 
+const REFS_HINT: &str = "ferrindex: said を直接呼ぶ所はありませんが、関数参照や import などの形で使われています。`ferrindex refs said` で引いてください\n";
+
+/// 呼び出しが無く、関数参照だけで使われる `said`。
+fn only_referenced() -> Repo {
+    let r = Repo::new();
+    r.write("a.kt", "class T { fun said() = 1 }\n");
+    r.write("b.kt", "fun use(t: T) = listOf(1).map(t::said)\n");
+    r
+}
+
+#[test]
+fn callers_without_calls_point_to_refs() {
+    let r = only_referenced();
+    for args in [
+        &["callers", "said"][..],
+        &["callers", "T.said"],
+        &["callers", "said", "--depth", "2"],
+    ] {
+        let o = r.run(args);
+        assert_eq!(
+            (o.code, o.out.as_str(), o.err.as_str()),
+            (1, "", REFS_HINT),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        r.run(&["refs", "said"]).lines(),
+        ["b.kt:1:34 ref in use\tfun use(t: T) = listOf(1).map(t::said)"]
+    );
+}
+
+#[test]
+fn precise_callers_without_calls_point_to_refs() {
+    let o = only_referenced().run(&["callers", "said", "--precise"]);
+    assert_eq!((o.code, o.out.as_str()), (1, ""));
+    assert!(o.err.ends_with(REFS_HINT), "{}", o.err);
+}
+
+#[test]
+fn callers_with_calls_do_not_point_to_refs() {
+    let o = repo().run(&["callers", "target"]);
+    assert_eq!((o.code, o.err.as_str()), (0, ""));
+}
+
 #[test]
 fn reference_only_name_is_found() {
     let r = repo();

@@ -114,6 +114,7 @@ cargo install --path .
 
 - `refs`は名前を含むファイルを検索のたびに解析します。OSのファイルキャッシュに載っていない最初の実行では大きなリポジトリで数十秒かかることがあります。
 - `callers`はRubyで括弧を付けずに書いた呼び出し（`helper`だけの行）を呼び出しと数えません。この行は`refs`に`ref`として出ます。
+- `callers`は関数参照（`::f`）や値として渡した関数を呼び出しと数えません。呼び出しが0件でもこうした使用箇所があれば、`refs`で引くよう標準エラー出力で案内します。
 - `callers`はRustのマクロの引数に書いた名前を直後に`(`、`::<…>(`、`!`と括弧のどれかが続くときだけ呼び出しと数えます。
 - `map`のtoken数はコードなら文字数を3.5で、それ以外なら4.0で割った値です。
 
@@ -364,6 +365,13 @@ dockerのデータディレクトリのように不要なものは`.gitignore`�
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ferrindex hook subagent-start" }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Bash",
@@ -379,9 +387,10 @@ dockerのデータディレクトリのように不要なものは`.gitignore`�
 | hook | 動作 |
 |---|---|
 | `session-start` | gitリポジトリの中ならferrindexの使い方の案内を標準出力に出します。Claude CodeはSessionStartの標準出力をClaudeのcontextに加えるのでClaudeはGrepやReadより先にferrindexを使えます。案内には`find`が定義の行を表示するので確認のgrepやReadは要らないこと、本体は`show`で引くこと、`callers`と`refs`の出力は確かめ直さずに使えること、この2つは名前の一致で探すので`Class.method`の修飾では絞れず、注意の行が出たときや正確な範囲が要るときは`--precise`を付けることを書きます。インデックスが無ければ`ferrindex update`をバックグラウンドで起動し、最初の検索が待つことがある旨を案内に足します。 |
+| `subagent-start` | `session-start`と同じ案内をサブエージェントのcontextに加えます。サブエージェントは親の会話の案内を受け継がないためです。 |
 | `post-tool-use` | Bashで`find`、`show`、`callers`、`refs`を実行した直後にだけ働きます。その出力で問いに答えられるならReadやrgで確かめ直さずに答えるようClaudeに添えます。確かめ直すとやり取りが1回増え、そのたびにClaude Codeは会話のcontextを読み直すので入力tokenが増えるからです。 |
 
-gitリポジトリの外、対象外のコマンド、入力の誤りでは、どちらのhookも何も出力しません。終了コードは常に0です。
+gitリポジトリの外、対象外のコマンド、入力の誤りでは、どのhookも何も出力しません。終了コードは常に0です。
 
 ## テスト
 
@@ -392,7 +401,7 @@ gitリポジトリの外、対象外のコマンド、入力の誤りでは、�
 
 ## アンインストール
 
-1. `settings.json`から`ferrindex hook session-start`と`ferrindex hook post-tool-use`の項目を消します。
+1. `settings.json`から`ferrindex hook session-start`、`ferrindex hook subagent-start`、`ferrindex hook post-tool-use`の項目を消します。
 2. `cargo uninstall ferrindex`を実行します。
 3. インデックスのディレクトリ`$XDG_CACHE_HOME/ferrindex`（未設定なら`~/.cache/ferrindex`）を削除します。
 4. 信頼済みリストのディレクトリ`$XDG_DATA_HOME/ferrindex`（未設定なら`~/.local/share/ferrindex`）を削除します。

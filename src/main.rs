@@ -9,6 +9,7 @@ fn main() -> ExitCode {
     if args.len() == 2 && args[0] == "hook" {
         let out = match args[1].to_str() {
             Some("session-start") => Some(ferrindex::hook::session_start(io::stdin())),
+            Some("subagent-start") => Some(ferrindex::hook::subagent_start(io::stdin())),
             Some("post-tool-use") => Some(ferrindex::hook::post_tool_use(io::stdin())),
             _ => None,
         };
