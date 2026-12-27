@@ -79,7 +79,7 @@ fn no_references_exits_1() {
     assert_eq!(r.run(&["supers", "A"]).code, 1);
 }
 
-const REFS_HINT: &str = "ferrindex: said を直接呼ぶ所はありませんが、関数参照や import などの形で使われています。`ferrindex refs said` で引いてください\n";
+const REFS_HINT: &str = "ferrindex: said の呼び出しと数えた所はありませんが、使用箇所はあります（関数参照、import、括弧なしの呼び出しなど）。callers の代わりに refs で引いてください\n";
 
 /// 呼び出しが無く、関数参照だけで使われる `said`。
 fn only_referenced() -> Repo {
@@ -108,6 +108,15 @@ fn callers_without_calls_point_to_refs() {
         r.run(&["refs", "said"]).lines(),
         ["b.kt:1:34 ref in use\tfun use(t: T) = listOf(1).map(t::said)"]
     );
+}
+
+/// Ruby の括弧なしの呼び出しは callers に出ないので、呼ばれていないと断定しない。
+#[test]
+fn ruby_calls_without_parentheses_point_to_refs() {
+    let r = Repo::new();
+    r.write("a.rb", "def said\nend\ndef t\n  said\nend\n");
+    let o = r.run(&["callers", "said"]);
+    assert_eq!((o.code, o.out.as_str(), o.err.as_str()), (1, "", REFS_HINT));
 }
 
 #[test]

@@ -145,7 +145,7 @@ pub(crate) fn refs_hint(ctx: &Ctx, view: &View, name: &str, err: &mut impl Write
     if refs(ctx, view, name, 1, &mut io::sink(), &mut io::sink())? {
         writeln!(
             err,
-            "ferrindex: {name} を直接呼ぶ所はありませんが、関数参照や import などの形で使われています。`ferrindex refs {name}` で引いてください"
+            "ferrindex: {name} の呼び出しと数えた所はありませんが、使用箇所はあります（関数参照、import、括弧なしの呼び出しなど）。callers の代わりに refs で引いてください"
         )?;
     }
     Ok(())
