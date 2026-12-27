@@ -63,6 +63,25 @@ pub fn session_start(stdin: impl Read) -> String {
     }
 }
 
+/// SubagentStart の hook。素の標準出力は文脈に入らないので、session-start と同じ案内を JSON で返す。
+pub fn subagent_start(stdin: impl Read) -> String {
+    let guidance = session_start(stdin);
+    if guidance.is_empty() {
+        return guidance;
+    }
+    context_json("SubagentStart", &guidance)
+}
+
+fn context_json(event: &str, context: &str) -> String {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": context,
+        }
+    })
+    .to_string()
+}
+
 const ANSWER_NOW: &str = "上の ferrindex の出力は、いまの作業ツリーから引いた位置と定義の行（show は本体）です。問いがこの位置と定義行で答えられるなら、Read、rg、grep、sed で確かめ直さずに、そのまま回答してください。足りない情報があるときだけ、その部分に絞って追加で調べてください。";
 
 /// コマンドのどこかで `ferrindex` の find、show、callers、refs を実行しているか。
@@ -85,13 +104,7 @@ pub fn post_tool_use(stdin: impl Read) -> String {
         return String::new();
     };
     match v["tool_input"]["command"].as_str() {
-        Some(c) if runs_lookup(c) => serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": ANSWER_NOW,
-            }
-        })
-        .to_string(),
+        Some(c) if runs_lookup(c) => context_json("PostToolUse", ANSWER_NOW),
         _ => String::new(),
     }
 }

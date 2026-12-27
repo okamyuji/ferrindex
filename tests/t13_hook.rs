@@ -171,6 +171,30 @@ fn cwd_outside_git_is_ignored() {
 }
 
 #[test]
+fn subagents_get_the_guidance_as_context() {
+    let r = Repo::new();
+    r.write("src/a.rs", SAMPLE);
+    let input = input(&r.root);
+    let h = hook_event(&r.xdg, "subagent-start", &input);
+    assert_eq!(h.code, 0);
+    let first = context_of(&h, "SubagentStart").unwrap();
+    assert_guidance(&first);
+    assert!(first.contains("背景で作成中"), "{first}");
+    wait_for_index(&r.xdg);
+    let h = hook_event(&r.xdg, "subagent-start", &input);
+    let later = context_of(&h, "SubagentStart").unwrap();
+    assert_eq!(later, guidance(&hook(&r.xdg, &input)));
+}
+
+#[test]
+fn subagent_hook_is_silent_outside_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    for stdin in [input(dir.path()), "{".to_string()] {
+        assert_silent_ok(&hook_event(dir.path(), "subagent-start", &stdin));
+    }
+}
+
+#[test]
 fn other_hook_names_are_usage_errors() {
     let r = Repo::new();
     assert_eq!(r.run(&["hook"]).code, 2);
@@ -190,9 +214,9 @@ fn post(command: &str) -> Hook {
     )
 }
 
-fn context_of(h: &Hook) -> Option<String> {
+fn context_of(h: &Hook, event: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(&h.out).ok()?;
-    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], event);
     v["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .map(str::to_string)
@@ -210,7 +234,7 @@ fn post_tool_use_adds_answer_now_note_after_lookups() {
     ] {
         let h = post(cmd);
         assert_eq!(h.code, 0, "{cmd}");
-        let note = context_of(&h).unwrap_or_else(|| panic!("no context for {cmd}"));
+        let note = context_of(&h, "PostToolUse").unwrap_or_else(|| panic!("no context for {cmd}"));
         assert!(note.contains("そのまま回答"), "{cmd}: {note}");
     }
 }

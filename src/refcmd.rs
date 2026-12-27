@@ -118,7 +118,13 @@ fn name_match(
 ) -> Res {
     let name = last_segment(term);
     match kind {
-        RefKind::Callers => indexed(ctx, view, &name, REF_CALL, limit, out, err),
+        RefKind::Callers => {
+            let found = indexed(ctx, view, &name, REF_CALL, limit, out, err)?;
+            if !found {
+                refs_hint(ctx, view, &name, err)?;
+            }
+            Ok(found)
+        }
         RefKind::Refs => refs(ctx, view, &name, limit, out, err),
         RefKind::Impls | RefKind::Supers => {
             let defs = resolve(view, term).map_err(|c| corrupt(c, ctx))?;
@@ -132,6 +138,17 @@ fn name_match(
             }
         }
     }
+}
+
+/// 呼び出しが0件でも、関数参照（`::f`）や値として渡す形では使われうる。使われていないと誤解されないよう知らせる。
+pub(crate) fn refs_hint(ctx: &Ctx, view: &View, name: &str, err: &mut impl Write) -> Res<()> {
+    if refs(ctx, view, name, 1, &mut io::sink(), &mut io::sink())? {
+        writeln!(
+            err,
+            "ferrindex: {name} の呼び出しと数えた所はありませんが、使用箇所はあります（関数参照、import、括弧なしの呼び出しなど）。callers の代わりに refs で引いてください"
+        )?;
+    }
+    Ok(())
 }
 
 /// 名前一致は呼び先の定義を区別しない。結果をそのまま答えに使われないよう、混ざりうるときに知らせる。
