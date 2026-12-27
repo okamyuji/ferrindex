@@ -77,8 +77,8 @@ fn a_name_with_several_definitions_is_followed_in_its_directory_and_marked() {
         o.lines(),
         [
             "a/run.rs: run:3",
-            "a/near.rs: near:2>run?",
-            "c/over.rs: over:2>near?",
+            "a/near.rs: near:2>?run",
+            "c/over.rs: over:2>?near",
         ]
     );
     assert_eq!(
@@ -92,7 +92,7 @@ fn no_note_when_every_call_of_an_ambiguous_name_is_near() {
     let r = same_named();
     r.write("b/run.rs", "fn run() {}\n");
     let o = r.run(&["callers", "leaf", "--depth", "2"]);
-    assert_eq!(o.lines(), ["a/run.rs: run:3", "a/near.rs: near:2>run?"]);
+    assert_eq!(o.lines(), ["a/run.rs: run:3", "a/near.rs: near:2>?run"]);
     assert_eq!(o.err, "");
 }
 
@@ -242,4 +242,86 @@ fn wrong_uses_of_depth_exit_2() {
                 .contains("callers <name> [--limit N] [--precise | --depth N]")
         );
     }
+}
+
+#[test]
+fn a_ruby_predicate_is_not_taken_for_an_unsure_row() {
+    let r = Repo::new();
+    r.write(
+        "a.rb",
+        "def leaf; end\ndef ok?\n  leaf()\nend\ndef runner\n  ok?()\nend\n",
+    );
+    let o = r.run(&["callers", "leaf", "--depth", "2"]);
+    assert_eq!(o.lines(), ["a.rb: ok?:3, runner:6>ok?"]);
+}
+
+#[test]
+fn a_c_header_declaration_does_not_make_a_name_ambiguous() {
+    let r = Repo::new();
+    r.write("include/x.h", "void mid(void);\n");
+    r.write(
+        "src/x.c",
+        "static void own(void);\nvoid leaf(void) {}\nvoid mid(void) { own(); }\nstatic void own(void) { leaf(); }\n",
+    );
+    r.write("app/main.c", "int app(void) { mid(); return 0; }\n");
+    let o = r.run(&["callers", "leaf", "--depth", "3"]);
+    assert_eq!(o.err, "");
+    assert_eq!(
+        o.lines(),
+        ["src/x.c: own:4, mid:3>own", "app/main.c: app:1>mid"]
+    );
+}
+
+#[test]
+fn c_functions_defined_in_two_places_stay_ambiguous() {
+    let r = Repo::new();
+    r.write("a/x.c", "void leaf(void) {}\nvoid mid(void) { leaf(); }\n");
+    r.write("a/y.c", "void near(void) { mid(); }\n");
+    r.write("b/x.c", "void mid(void) {}\n");
+    let o = r.run(&["callers", "leaf", "--depth", "2"]);
+    assert_eq!(o.lines(), ["a/x.c: mid:2", "a/y.c: near:1>?mid"]);
+    // 定義がヘッダにしか無いときは、ヘッダも数える。
+    let r = Repo::new();
+    r.write("a/x.h", "inline void mid() { leaf(); }\n");
+    r.write("a/y.cc", "void near() { mid(); }\n");
+    r.write("b/x.h", "inline void mid() {}\n");
+    let o = r.run(&["callers", "leaf", "--depth", "2"]);
+    assert_eq!(o.lines(), ["a/x.h: mid:1", "a/y.cc: near:1>?mid"]);
+}
+
+#[test]
+fn a_sibling_directory_is_not_near_and_a_dropped_name_is_noted_once() {
+    let r = Repo::new();
+    r.write("z.rs", "fn leaf() {}\n");
+    r.write("top/a/run.rs", "fn run() {\n    leaf();\n}\n");
+    r.write(
+        "top/b/run.rs",
+        "fn run() {\n    leaf();\n}\nfn b() {\n    run();\n}\n",
+    );
+    r.write("top/c/far.rs", "fn far() {\n    run();\n}\n");
+    let o = r.run(&["callers", "leaf", "--depth", "2"]);
+    assert_eq!(
+        o.lines(),
+        ["top/a/run.rs: run:2", "top/b/run.rs: run:2, b:5>?run"]
+    );
+    assert!(o.err.ends_with(" callers で引けます: run\n"), "{}", o.err);
+}
+
+#[test]
+fn control_characters_in_names_are_escaped_everywhere() {
+    let r = Repo::new();
+    let run = "`r\u{1b}n`";
+    r.write(
+        "a/x.kt",
+        &format!(
+            "fun leaf() {{}}\nfun {run}() {{\n    leaf()\n}}\nfun near() {{\n    {run}()\n}}\n"
+        ),
+    );
+    r.write(
+        "b/y.kt",
+        &format!("fun {run}() {{}}\nfun far() {{\n    {run}()\n}}\n"),
+    );
+    let o = r.run(&["callers", "leaf", "--depth", "2"]);
+    assert_eq!(o.lines(), ["a/x.kt: `r\\x1bn`:3, near:6>?`r\\x1bn`"]);
+    assert!(o.err.ends_with(": `r\\x1bn`\n"), "{:?}", o.err);
 }
