@@ -325,3 +325,16 @@ fn control_characters_in_names_are_escaped_everywhere() {
     assert_eq!(o.lines(), ["a/x.kt: `r\\x1bn`:3, near:6>?`r\\x1bn`"]);
     assert!(o.err.ends_with(": `r\\x1bn`\n"), "{:?}", o.err);
 }
+
+#[test]
+fn private_methods_of_javascript_and_typescript_are_followed() {
+    for file in ["a.js", "a.ts"] {
+        let r = Repo::new();
+        r.write(
+            file,
+            "function leaf() {}\nclass C {\n  #mid() { leaf(); }\n  go() { this.#mid(); }\n}\n",
+        );
+        let o = r.run(&["callers", "leaf", "--depth", "2"]);
+        assert_eq!(o.lines(), [format!("{file}: #mid:3, go:4>#mid")]);
+    }
+}
