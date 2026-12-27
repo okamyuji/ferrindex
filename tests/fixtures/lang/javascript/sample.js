@@ -7,3 +7,7 @@ class Box {
 function top(a) {
   return a + 1;
 }
+
+class Hider {
+  #hidden() {}
+}
